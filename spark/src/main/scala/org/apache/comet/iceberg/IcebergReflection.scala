@@ -681,9 +681,19 @@ object IcebergReflection extends Logging {
         .toRight(s"could not read the FileIO that ${cls.getName} wraps")
         .flatMap(abfsStorageHadoopConfOf(_, location))
     } else if (classNameInHierarchy(cls, Set(ClassNames.HADOOP_FILE_IO))) {
-      Right(findMethodInHierarchy(cls, "getConf").flatMap { confMethod =>
-        Option(confMethod.invoke(fileIO)).collect { case conf: Configuration => conf }
-      })
+      val conf =
+        try {
+          findMethodInHierarchy(cls, "getConf").flatMap { confMethod =>
+            Option(confMethod.invoke(fileIO)).collect { case c: Configuration => c }
+          }
+        } catch {
+          case e: Exception =>
+            logError(s"Iceberg reflection failure: could not read ${cls.getName}.getConf: $e")
+            None
+        }
+      conf
+        .map(Some(_))
+        .toRight(s"could not read the Hadoop configuration of ${cls.getName} for $location")
     } else if (classNameInHierarchy(cls, Set(ClassNames.ADLS_FILE_IO))) {
       Right(None)
     } else {
