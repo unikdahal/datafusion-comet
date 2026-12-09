@@ -28,6 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
+import scala.util.{Failure, Success, Try}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.internal.Logging
@@ -685,12 +686,46 @@ case class CometScanRule(session: SparkSession)
         }
         val icebergDataBucket: Option[String] = taskValidation.dataFileBuckets.headOption
 
-        // The native FileIO authenticates to Azure with one set of `adls.*` credentials, resolved
-        // by hadoop-azure for the container and account the data and delete files live in.
+        // Extract all Iceberg metadata once using reflection.
+        // If any required reflection fails, this returns None, and we fall back to Spark.
+        // First get metadataLocation and catalogProperties which are needed by the factory.
+        val tableOpt = IcebergReflection.getTable(scanExec.scan)
+
+        val metadataLocationOpt = tableOpt.flatMap { table =>
+          IcebergReflection.getMetadataLocation(table)
+        }
+
+        // An ABFS table authenticates as its FileIO does for the data location: from the Hadoop
+        // configuration, catalog `hadoop.*` overrides included (HadoopFileIO), or from its own
+        // `adls.*` properties (ADLSFileIO), never a mix of the two. The native FileIO holds one
+        // set of credentials, for the one container and account the data and delete files use.
+        val abfsInScan = taskValidation.abfsStores.nonEmpty ||
+          taskValidation.invalidAbfsLocation.nonEmpty ||
+          metadataLocationOpt.exists(IcebergAdlsProperties.isAbfsLocation)
+        taskValidation.invalidAbfsLocation match {
+          case Some(reason) =>
+            fallbackReasons += reason
+            return withFallbackReasons(scanExec, fallbackReasons.toSet)
+          case None =>
+        }
+        val abfsHadoopConf: Option[Configuration] =
+          if (!abfsInScan) {
+            None
+          } else {
+            Try(tableOpt.flatMap(IcebergReflection.getFileIOHadoopConf)) match {
+              case Success(conf) => conf
+              case Failure(e) =>
+                fallbackReasons += "Could not resolve the FileIO of the ABFS table: " +
+                  s"${e.getMessage}"
+                return withFallbackReasons(scanExec, fallbackReasons.toSet)
+            }
+          }
         val adlsProperties: Map[String, String] = taskValidation.abfsStores.toSeq match {
           case Seq() => Map.empty
           case Seq((_, location)) =>
-            IcebergAdlsProperties.fromHadoop(hadoopConf, new URI(location)) match {
+            abfsHadoopConf
+              .map(IcebergAdlsProperties.fromHadoop(_, new URI(location)))
+              .getOrElse(Right(Map.empty[String, String])) match {
               case Right(properties) => properties
               case Left(reason) =>
                 fallbackReasons += reason
@@ -701,15 +736,6 @@ case class CometScanRule(session: SparkSession)
               s"container or account (${stores.map(_._1).sorted.mkString(", ")}); Comet's " +
               "native reader resolves the credentials of one per scan"
             return withFallbackReasons(scanExec, fallbackReasons.toSet)
-        }
-
-        // Extract all Iceberg metadata once using reflection.
-        // If any required reflection fails, this returns None, and we fall back to Spark.
-        // First get metadataLocation and catalogProperties which are needed by the factory.
-        val tableOpt = IcebergReflection.getTable(scanExec.scan)
-
-        val metadataLocationOpt = tableOpt.flatMap { table =>
-          IcebergReflection.getMetadataLocation(table)
         }
 
         val metadataOpt = metadataLocationOpt.flatMap { metadataLocation =>
@@ -746,8 +772,7 @@ case class CometScanRule(session: SparkSession)
             // Only a scheme the native Iceberg reader can open is worth resolving credentials
             // for, and ABFS credentials are already in `adlsProperties`: resolving them again
             // would run a KeyProvider a second time.
-            val isAbfsMetadata =
-              NativeConfig.lowerScheme(effectiveUri).exists(IcebergAdlsProperties.isAbfsScheme)
+            val isAbfsMetadata = IcebergAdlsProperties.isAbfsLocation(effectiveLocation)
             val hadoopS3Options =
               if (CometScanRule.isIcebergReadableScheme(effectiveUri, s3CompliantSchemes) &&
                 !isAbfsMetadata) {
@@ -798,7 +823,12 @@ case class CometScanRule(session: SparkSession)
             }
             val catalogProperties =
               hadoopDerivedProperties ++ adlsProperties ++ derivedHdfsProperties ++
-                IcebergAdlsProperties.translateFileIOProperties(fileIOProperties) ++
+                (if (abfsInScan) {
+                   IcebergAdlsProperties
+                     .fileIOPropertiesFor(fileIOProperties, abfsHadoopConf.isDefined)
+                 } else {
+                   fileIOProperties
+                 }) ++
                 hadoopS3Options
                   .get(COMET_S3_COMPLIANT_SCHEMES_KEY)
                   .map(COMET_S3_COMPLIANT_SCHEMES_KEY -> _)
@@ -879,7 +909,7 @@ case class CometScanRule(session: SparkSession)
             false
         }
 
-        val adlsFileIOSupported = taskValidation.abfsStores.isEmpty || {
+        val adlsFileIOSupported = !abfsInScan || abfsHadoopConf.isDefined || {
           val unsupported = IcebergAdlsProperties.unsupportedFileIOProperties(
             IcebergReflection.getFileIOProperties(metadata.table).getOrElse(Map.empty))
           unsupported.isEmpty || {
@@ -1762,10 +1792,7 @@ object CometScanRule extends Logging {
    */
   private[rules] def hasOpenableAuthority(uri: URI, s3CompliantSchemes: Set[String]): Boolean = {
     val scheme = NativeConfig.lowerScheme(uri)
-    scheme.isEmpty || scheme.contains("file") ||
-    (uri.getRawAuthority != null &&
-      (!scheme.exists(IcebergAdlsProperties.isAbfsScheme) ||
-        Option(uri.getRawUserInfo).exists(_.takeWhile(_ != ':').nonEmpty))) ||
+    scheme.isEmpty || scheme.contains("file") || uri.getRawAuthority != null ||
     // Hostless: only an opt-in alias is openable, by promoting the bucket from the first path
     // segment natively. Other schemes still need a host.
     (scheme.exists(s3CompliantSchemes.contains) &&
@@ -1825,6 +1852,7 @@ object CometScanRule extends Logging {
     // ABFS stores (`scheme://container@host`) of the data/delete files, each with one of its
     // locations, for the single-store check and the credential resolution in CometScanRule.
     val abfsStores = mutable.LinkedHashMap[String, String]()
+    var invalidAbfsLocation: Option[String] = None
     // First data/delete location with a readable scheme but no URL host (see
     // hasOpenableAuthority); non-empty => decline. One example suffices for the message.
     var hostlessLocation: Option[String] = None
@@ -1853,8 +1881,17 @@ object CometScanRule extends Logging {
           val slash = rawPath.lastIndexOf('/')
           if (slash > 0) hdfsDirectories += rawPath.substring(0, slash)
         } else if (IcebergAdlsProperties.isAbfsScheme(scheme)) {
-          val store = NativeConfig.displayAuthority(uri)
-          if (!abfsStores.contains(store)) abfsStores(store) = rawPath
+          IcebergAdlsProperties.abfsLocationProblem(rawPath) match {
+            case Some(problem) =>
+              if (invalidAbfsLocation.isEmpty) {
+                invalidAbfsLocation = Some(
+                  "Comet's native Iceberg reader cannot open the ABFS location " +
+                    s"'${NativeConfig.displayAuthority(uri)}': $problem")
+              }
+            case None =>
+              val store = NativeConfig.displayAuthority(uri).toLowerCase(Locale.ROOT)
+              if (!abfsStores.contains(store)) abfsStores(store) = rawPath
+          }
         } else {
           // bucketForUri yields None for non-S3-family URIs, so no scheme re-check is needed.
           NativeConfig.bucketForUri(uri, s3CompliantSchemes).foreach(dataFileBuckets += _)
@@ -1935,7 +1972,8 @@ object CometScanRule extends Logging {
       hdfsDirectories.toSet,
       hostlessLocation,
       requiredFieldIds,
-      abfsStores.toMap)
+      abfsStores.toMap,
+      invalidAbfsLocation)
   }
 
   /**
@@ -1965,4 +2003,5 @@ case class IcebergTaskValidationResult(
     hdfsDirectories: Set[String],
     hostlessLocation: Option[String],
     requiredFieldIds: Set[Int],
-    abfsStores: Map[String, String] = Map.empty)
+    abfsStores: Map[String, String] = Map.empty,
+    invalidAbfsLocation: Option[String] = None)

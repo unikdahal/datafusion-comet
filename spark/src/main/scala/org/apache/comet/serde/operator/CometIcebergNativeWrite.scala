@@ -860,35 +860,35 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
           Some(s"unsupported storage scheme: $scheme")
         } else if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
           Some(s"$scheme data location has no bucket in its authority: $location")
-        } else if (IcebergAdlsProperties.isAbfsScheme(scheme) && !hasAbfsContainer(location)) {
-          Some(s"$scheme data location has no container in its authority: $location")
+        } else if (IcebergAdlsProperties.isAbfsScheme(scheme)) {
+          IcebergAdlsProperties
+            .abfsLocationProblem(location)
+            .map(problem => s"cannot open the $scheme data location $location: $problem")
         } else {
           None
         }
     }
 
-  /** True when an `abfs[s]://` location names its container (`container@account...`). */
-  private[comet] def hasAbfsContainer(location: String): Boolean = {
-    val authority = location.substring(location.indexOf(':') + 1).stripPrefix("//")
-    val at = authority.takeWhile(_ != '/').lastIndexOf('@')
-    at > 0 && authority.take(at).takeWhile(_ != ':').nonEmpty
-  }
-
-  // The native writer authenticates to Azure with the `adls.*` credentials hadoop-azure resolves
-  // for the data location, or the FileIO's own; anything else it would ignore declines the write.
+  // The native writer authenticates to Azure as the table's FileIO does for the data location:
+  // from the Hadoop configuration (HadoopFileIO) or from the FileIO's `adls.*` properties
+  // (ADLSFileIO). Anything it would ignore declines the write.
   private val requireSupportedAzureStorage: TriggerRule = ctx =>
     IcebergReflection
       .getDataLocation(ctx.table)
-      .filter(location => IcebergAdlsProperties.isAbfsScheme(storageScheme(location)))
+      .filter(IcebergAdlsProperties.isAbfsLocation)
       .flatMap { location =>
-        unsupportedSettingsReason(
-          "ADLS FileIO",
-          IcebergAdlsProperties.unsupportedFileIOProperties(ctx.fileIOProperties)).orElse {
-          Try(new java.net.URI(location)) match {
-            case Success(uri) =>
-              IcebergAdlsProperties.fromHadoop(ctx.s3HadoopConf, uri).swap.toOption
-            case Failure(_) => Some(s"cannot parse the ABFS data location: $location")
-          }
+        Try(IcebergReflection.getFileIOHadoopConf(ctx.table).isDefined) match {
+          case Failure(e) => Some(s"could not resolve the FileIO for $location: ${e.getMessage}")
+          case Success(false) =>
+            unsupportedSettingsReason(
+              "ADLS FileIO",
+              IcebergAdlsProperties.unsupportedFileIOProperties(ctx.fileIOProperties))
+          case Success(true) =>
+            Try(new java.net.URI(location)) match {
+              case Success(uri) =>
+                IcebergAdlsProperties.fromHadoop(ctx.s3HadoopConf, uri).swap.toOption
+              case Failure(_) => Some(s"cannot parse the ABFS data location: $location")
+            }
         }
       }
 
@@ -1516,7 +1516,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     // `fs.comet.s3Compliant.schemes` into `catalogProperties`, as the scan does, since
     // `storage_factory_for` reads the opt-in from there.
     val dataBucket = NativeConfig.bucketForUri(dataUri, Set.empty)
-    val isAbfsDataLocation = IcebergAdlsProperties.isAbfsScheme(storageScheme(dataLocation))
+    val isAbfsDataLocation = IcebergAdlsProperties.isAbfsLocation(dataLocation)
     val hadoopDerivedProperties =
       if (isAbfsDataLocation) {
         IcebergAdlsProperties.fromHadoop(writeHadoopConf, dataUri) match {
@@ -1553,8 +1553,15 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     val storageFileIOProperties =
       if (s3aEncryption.isEmpty) fileIOProperties
       else fileIOProperties.filter { case (k, _) => !k.startsWith("s3.sse.") }
-    val catalogProperties = hadoopDerivedProperties ++
-      IcebergAdlsProperties.translateFileIOProperties(storageFileIOProperties) ++
+    val writeFileIOProperties =
+      if (isAbfsDataLocation) {
+        IcebergAdlsProperties.fileIOPropertiesFor(
+          storageFileIOProperties,
+          usesHadoopConf = IcebergReflection.getFileIOHadoopConf(table).isDefined)
+      } else {
+        storageFileIOProperties
+      }
+    val catalogProperties = hadoopDerivedProperties ++ writeFileIOProperties ++
       s3aEncryption ++ s3aCredentials + CometIcebergNativeScan.ioTimeoutProperty()
 
     val common = IcebergWriteProtoTranslation.buildCommon(

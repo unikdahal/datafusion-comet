@@ -68,7 +68,46 @@ private[comet] object IcebergAdlsProperties {
   /** The Hadoop ABFS key prefix for customer-provided keys and encryption context providers. */
   private val EncryptionKeyPrefix = "fs.azure.encryption."
 
+  private val CredentialProviderPath = "hadoop.security.credential.provider.path"
+
+  private lazy val coreDefaults: Configuration = {
+    val conf = new Configuration(false)
+    conf.addResource("core-default.xml")
+    conf
+  }
+
   def isAbfsScheme(scheme: String): Boolean = scheme == "abfs" || scheme == "abfss"
+
+  /** True when `location`'s scheme, read up to the first `:` as native does, is ABFS. */
+  def isAbfsLocation(location: String): Boolean = {
+    val colon = location.indexOf(':')
+    colon > 0 && isAbfsScheme(location.substring(0, colon))
+  }
+
+  /**
+   * Why iceberg-rust cannot open `location`, or None. Its Azure storage takes the container from
+   * the user info and requires a `<account>.dfs.<endpoint suffix>` host. String-based, like the
+   * native parser, because an Iceberg location may carry characters `java.net.URI` rejects.
+   */
+  def abfsLocationProblem(location: String): Option[String] = {
+    val rest = location.substring(location.indexOf(':') + 1)
+    if (!rest.startsWith("//")) {
+      Some("it has no authority")
+    } else {
+      val authority = rest.drop(2).takeWhile(c => c != '/' && c != '?' && c != '#')
+      val at = authority.lastIndexOf('@')
+      val container = if (at < 0) "" else authority.take(at).takeWhile(_ != ':')
+      val labels = authority.drop(at + 1).takeWhile(_ != ':').split("\\.", -1).toSeq
+      if (container.isEmpty) {
+        Some("it names no container (`<container>@<account>...`)")
+      } else if (labels.length < 3 || labels.exists(_.isEmpty) ||
+        !labels(1).equalsIgnoreCase("dfs")) {
+        Some("its host is not `<account>.dfs.<endpoint suffix>`")
+      } else {
+        None
+      }
+    }
+  }
 
   /**
    * The `adls.*` properties for `uri` from the Hadoop configuration, or why the native Iceberg
@@ -94,6 +133,14 @@ private[comet] object IcebergAdlsProperties {
     val location = NativeConfig.displayAuthority(uri)
     def unsupported(what: String): Left[String, Nothing] =
       Left(s"Comet's native Iceberg storage does not support $what for $location")
+    // A blank value would leave the native storage to fall through to a managed identity.
+    def required(
+        key: String,
+        normalize: String => String = _.trim): Either[String, String] = outcome match {
+      case Resolved(_, _, values) =>
+        values.get(key).map(normalize).filter(_.nonEmpty).toRight(s"$key is empty for $location")
+      case _ => Left(s"$key is not resolved for $location")
+    }
 
     outcome match {
       case Unconfigured => Right(Map.empty)
@@ -105,23 +152,27 @@ private[comet] object IcebergAdlsProperties {
       case Resolved(authType, providerClass, values) =>
         val account = accountName(uri)
         (authType, providerClass) match {
+          case _ if account.isEmpty =>
+            unsupported("a location without a storage account")
           case ("SharedKey", _) =>
-            Right(Map(AccountName -> account, AccountKey -> values(Keys.ACCOUNT_KEY)))
+            required(Keys.ACCOUNT_KEY).map(key => Map(AccountName -> account, AccountKey -> key))
           case ("SAS", None) =>
-            val token = values(Keys.SAS_FIXED_TOKEN).stripPrefix("?")
-            Right(Map(AccountName -> account, SasToken -> token))
+            required(Keys.SAS_FIXED_TOKEN, _.trim.stripPrefix("?")).map(token =>
+              Map(AccountName -> account, SasToken -> token))
           case ("SAS", Some(provider)) =>
             unsupported(s"ABFS SAS token provider $provider")
           case ("OAuth", Some(Providers.CLIENT_CREDS)) =>
             clientCredentials(values.getOrElse(Keys.CLIENT_ENDPOINT, "")) match {
               case Some((authorityHost, tenant)) =>
-                Right(
-                  Map(
-                    AccountName -> account,
-                    ClientId -> values.getOrElse(Keys.CLIENT_ID, ""),
-                    ClientSecret -> values.getOrElse(Keys.CLIENT_SECRET, ""),
-                    TenantId -> tenant,
-                    AuthorityHost -> authorityHost))
+                for {
+                  clientId <- required(Keys.CLIENT_ID)
+                  clientSecret <- required(Keys.CLIENT_SECRET)
+                } yield Map(
+                  AccountName -> account,
+                  ClientId -> clientId,
+                  ClientSecret -> clientSecret,
+                  TenantId -> tenant,
+                  AuthorityHost -> authorityHost)
               case None =>
                 unsupported(
                   s"the OAuth client credentials endpoint in ${Keys.CLIENT_ENDPOINT} " +
@@ -157,16 +208,26 @@ private[comet] object IcebergAdlsProperties {
     }.toSeq.sorted
 
   /**
-   * `fileIOProperties` with iceberg-java's shared-key names added under iceberg-rust's. A key
-   * iceberg-rust already reads wins over its iceberg-java spelling.
+   * The FileIO properties native receives for an ABFS table, which authenticates as its FileIO
+   * does for the data location. A FileIO with a Hadoop configuration (`HadoopFileIO`) reads no
+   * `adls.*` property, so they are dropped and the Hadoop-derived ones apply alone. Any other
+   * (`ADLSFileIO`) authenticates from these alone: iceberg-java's shared-key names are added
+   * under iceberg-rust's, which win when both are set, and the account name is lowercased to
+   * match the host iceberg-rust compares it with.
    */
-  def translateFileIOProperties(fileIOProperties: Map[String, String]): Map[String, String] = {
-    val translated =
-      Seq(JavaSharedKeyAccountName -> AccountName, JavaSharedKeyAccountKey -> AccountKey)
-        .flatMap { case (javaKey, rustKey) => fileIOProperties.get(javaKey).map(rustKey -> _) }
-        .toMap
-    translated ++ fileIOProperties
-  }
+  def fileIOPropertiesFor(
+      fileIOProperties: Map[String, String],
+      usesHadoopConf: Boolean): Map[String, String] =
+    if (usesHadoopConf) {
+      fileIOProperties.filter { case (key, _) => !key.startsWith("adls.") }
+    } else {
+      val translated =
+        Seq(JavaSharedKeyAccountName -> AccountName, JavaSharedKeyAccountKey -> AccountKey)
+          .flatMap { case (javaKey, rustKey) => fileIOProperties.get(javaKey).map(rustKey -> _) }
+          .toMap
+      val merged = translated ++ fileIOProperties
+      merged ++ merged.get(AccountName).map(AccountName -> _.toLowerCase(Locale.ROOT))
+    }
 
   /**
    * The authority host and tenant for a client credentials endpoint such as
@@ -197,23 +258,29 @@ private[comet] object IcebergAdlsProperties {
   private[comet] def accountName(uri: URI): String =
     Option(uri.getHost).getOrElse("").takeWhile(_ != '.').toLowerCase(Locale.ROOT)
 
+  // A credential provider (a JCEKS keystore, for example) can hold any auth key, and
+  // `Configuration.iterator` does not list what it holds, so it hands the decision to Hadoop.
   private def namesAbfsAuthentication(hadoopConf: Configuration): Boolean = {
     val authKeys = AbfsAuthResolver.plainAuthKeys ++ AbfsAuthResolver.passwordAuthKeys
+    Option(hadoopConf.getTrimmed(CredentialProviderPath)).exists(_.nonEmpty) ||
     explicitKeys(
       hadoopConf,
       key => authKeys.exists(auth => key == auth || key.startsWith(auth + "."))).nonEmpty
   }
 
-  // Keys a source other than Hadoop's own `*-default.xml` set, sorted.
+  // Keys set other than by Hadoop's own `*-default.xml`, sorted. A value equal to the
+  // core-default.xml one counts as unset: a FileIO's Configuration is rebuilt entry by entry, so
+  // its defaults lose their source.
   private def explicitKeys(hadoopConf: Configuration, matches: String => Boolean): Seq[String] =
     hadoopConf.iterator().asScala
       .map(_.getKey)
       .filter(matches)
       .filter { key =>
-        Option(hadoopConf.getPropertySources(key)) match {
-          case Some(sources) if sources.nonEmpty => !sources.forall(_.endsWith("-default.xml"))
-          case _ => true
+        val fromDefaults = Option(hadoopConf.getPropertySources(key)) match {
+          case Some(sources) if sources.nonEmpty => sources.forall(_.endsWith("-default.xml"))
+          case _ => false
         }
+        !fromDefaults && hadoopConf.getRaw(key) != coreDefaults.getRaw(key)
       }
       .toSeq
       .sorted

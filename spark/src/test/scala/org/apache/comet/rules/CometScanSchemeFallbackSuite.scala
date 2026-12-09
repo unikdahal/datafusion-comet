@@ -307,14 +307,6 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(
       !openable("blob:///bucket/k.parquet", Set.empty),
       "without opt-in, blob gets no bucket promotion, so a hostless blob location is unopenable")
-    // ABFS: iceberg-rust takes the container from the user info, so it must be there.
-    assert(openable("abfss://data@acct.dfs.core.windows.net/k.parquet"))
-    assert(
-      !openable("abfss://acct.dfs.core.windows.net/k.parquet"),
-      "an abfss location without a container cannot be opened")
-    assert(
-      !openable("abfs://@acct.dfs.core.windows.net/k.parquet"),
-      "an empty container cannot be opened")
   }
 
   test("iceberg scan and write decline a wasb table instead of failing at execution") {
