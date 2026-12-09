@@ -28,7 +28,6 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
-import scala.util.{Failure, Success, Try}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.internal.Logging
@@ -699,27 +698,38 @@ case class CometScanRule(session: SparkSession)
         // configuration, catalog `hadoop.*` overrides included (HadoopFileIO), or from its own
         // `adls.*` properties (ADLSFileIO), never a mix of the two. The native FileIO holds one
         // set of credentials, for the one container and account the data and delete files use.
-        val abfsInScan = taskValidation.abfsStores.nonEmpty ||
-          taskValidation.invalidAbfsLocation.nonEmpty ||
-          metadataLocationOpt.exists(IcebergAdlsProperties.isAbfsLocation)
-        taskValidation.invalidAbfsLocation match {
+        val abfsMetadataLocation =
+          metadataLocationOpt.filter(IcebergAdlsProperties.isAbfsLocation)
+        val invalidAbfsLocation = taskValidation.invalidAbfsLocation.orElse {
+          abfsMetadataLocation.flatMap { location =>
+            IcebergAdlsProperties
+              .abfsLocationProblem(location)
+              .map(problem =>
+                s"Comet's native Iceberg reader cannot open the ABFS metadata location: $problem")
+          }
+        }
+        invalidAbfsLocation match {
           case Some(reason) =>
             fallbackReasons += reason
             return withFallbackReasons(scanExec, fallbackReasons.toSet)
           case None =>
         }
-        val abfsHadoopConf: Option[Configuration] =
-          if (!abfsInScan) {
-            None
-          } else {
-            Try(tableOpt.flatMap(IcebergReflection.getFileIOHadoopConf)) match {
-              case Success(conf) => conf
-              case Failure(e) =>
-                fallbackReasons += "Could not resolve the FileIO of the ABFS table: " +
-                  s"${e.getMessage}"
+        val abfsLocation =
+          taskValidation.abfsStores.values.headOption.orElse(abfsMetadataLocation)
+        val abfsInScan = abfsLocation.isDefined
+        val abfsHadoopConf: Option[Configuration] = abfsLocation match {
+          case None => None
+          case Some(location) =>
+            tableOpt
+              .toRight("could not read the Iceberg table")
+              .flatMap(IcebergReflection.abfsStorageHadoopConf(_, location)) match {
+              case Right(conf) => conf
+              case Left(reason) =>
+                fallbackReasons += "Comet's native Iceberg reader cannot authenticate to ABFS: " +
+                  reason
                 return withFallbackReasons(scanExec, fallbackReasons.toSet)
             }
-          }
+        }
         val adlsProperties: Map[String, String] = taskValidation.abfsStores.toSeq match {
           case Seq() => Map.empty
           case Seq((_, location)) =>

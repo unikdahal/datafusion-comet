@@ -25,6 +25,7 @@ import java.nio.file.Files
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
+import org.apache.commons.io.FileUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.security.alias.CredentialProviderFactory
 
@@ -67,6 +68,10 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       Right(Map(AccountName -> "myacct", ClientId -> "uami"))
     translate(uri, Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> imds))) shouldBe
       Right(Map(AccountName -> "myacct"))
+    translate(
+      uri,
+      Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> imds, Keys.CLIENT_ID -> " "))
+    ) shouldBe Right(Map(AccountName -> "myacct"))
 
     val custom = translate(
       uri,
@@ -102,6 +107,7 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       Resolved("SharedKey", None, Map(Keys.ACCOUNT_KEY -> " ")) -> Keys.ACCOUNT_KEY,
       Resolved("SharedKey", None, Map.empty) -> Keys.ACCOUNT_KEY,
       Resolved("SAS", None, Map(Keys.SAS_FIXED_TOKEN -> "?")) -> Keys.SAS_FIXED_TOKEN,
+      Resolved("SAS", None, Map(Keys.SAS_FIXED_TOKEN -> " ? ")) -> Keys.SAS_FIXED_TOKEN,
       Resolved(
         "OAuth",
         Some(Providers.CLIENT_CREDS),
@@ -140,19 +146,23 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
 
   test("fromHadoop - an account key held only in a credential provider is resolved") {
     val dir = Files.createTempDirectory("iceberg-adls")
-    val conf = new Configuration(false)
-    conf.set(
-      CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH,
-      s"jceks://file${dir.resolve("creds.jceks").toUri.getRawPath}")
-    val provider = CredentialProviderFactory.getProviders(conf).get(0)
-    val accountKey = "c2VjcmV0LWtleS0xMjM0NQ=="
-    provider.createCredentialEntry(
-      s"${Keys.ACCOUNT_KEY}.myacct.dfs.core.windows.net",
-      accountKey.toCharArray)
-    provider.flush()
+    try {
+      val conf = new Configuration(false)
+      conf.set(
+        CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH,
+        s"jceks://file${dir.resolve("creds.jceks").toUri.getRawPath}")
+      val provider = CredentialProviderFactory.getProviders(conf).get(0)
+      val accountKey = "c2VjcmV0LWtleS0xMjM0NQ=="
+      provider.createCredentialEntry(
+        s"${Keys.ACCOUNT_KEY}.myacct.dfs.core.windows.net",
+        accountKey.toCharArray)
+      provider.flush()
 
-    fromHadoop(conf, new URI("abfss://data@myacct.dfs.core.windows.net/t/f.parquet")) shouldBe
-      Right(Map(AccountName -> "myacct", AccountKey -> accountKey))
+      fromHadoop(conf, new URI("abfss://data@myacct.dfs.core.windows.net/t/f.parquet")) shouldBe
+        Right(Map(AccountName -> "myacct", AccountKey -> accountKey))
+    } finally {
+      FileUtils.deleteDirectory(dir.toFile)
+    }
   }
 
   test("fromHadoop - encryption settings fall back and name only the keys") {
@@ -191,7 +201,8 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
     Seq(
       "abfss://data@acct.dfs.core.windows.net/t/f.parquet",
       "abfs://data@ACCT.DFS.core.chinacloudapi.cn/f",
-      "abfss://data:pw@acct.dfs.core.windows.net:443/f").foreach { location =>
+      "abfss://data:pw@acct.dfs.core.windows.net:443/f",
+      "abfs://data@acct.dfs.core.windows.net:80/f").foreach { location =>
       abfsLocationProblem(location) shouldBe None
     }
     Seq(
@@ -202,6 +213,8 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       "abfss://data@acct.blob.core.windows.net/f" -> "host",
       "abfss://data@.dfs.core.windows.net/f" -> "host",
       "abfss://data@acct.dfs./f" -> "host",
+      "abfss://data@acct.dfs.core.windows.net:8443/f" -> "port 8443",
+      "abfs://data@acct.dfs.core.windows.net:443/f" -> "port 443",
       "abfss:/data/f" -> "authority").foreach { case (location, problem) =>
       abfsLocationProblem(location).getOrElse(fail(s"$location admitted")) should include(problem)
     }

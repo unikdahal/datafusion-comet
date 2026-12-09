@@ -86,8 +86,9 @@ private[comet] object IcebergAdlsProperties {
 
   /**
    * Why iceberg-rust cannot open `location`, or None. Its Azure storage takes the container from
-   * the user info and requires a `<account>.dfs.<endpoint suffix>` host. String-based, like the
-   * native parser, because an Iceberg location may carry characters `java.net.URI` rejects.
+   * the user info, requires a `<account>.dfs.<endpoint suffix>` host, and connects to the
+   * scheme's default port whatever the location names. String-based, like the native parser,
+   * because an Iceberg location may carry characters `java.net.URI` rejects.
    */
   def abfsLocationProblem(location: String): Option[String] = {
     val rest = location.substring(location.indexOf(':') + 1)
@@ -97,12 +98,17 @@ private[comet] object IcebergAdlsProperties {
       val authority = rest.drop(2).takeWhile(c => c != '/' && c != '?' && c != '#')
       val at = authority.lastIndexOf('@')
       val container = if (at < 0) "" else authority.take(at).takeWhile(_ != ':')
-      val labels = authority.drop(at + 1).takeWhile(_ != ':').split("\\.", -1).toSeq
+      val hostAndPort = authority.drop(at + 1)
+      val labels = hostAndPort.takeWhile(_ != ':').split("\\.", -1).toSeq
+      val port = hostAndPort.dropWhile(_ != ':').drop(1)
+      val defaultPort = if (location.startsWith("abfss:")) "443" else "80"
       if (container.isEmpty) {
         Some("it names no container (`<container>@<account>...`)")
       } else if (labels.length < 3 || labels.exists(_.isEmpty) ||
         !labels(1).equalsIgnoreCase("dfs")) {
         Some("its host is not `<account>.dfs.<endpoint suffix>`")
+      } else if (port.nonEmpty && port != defaultPort) {
+        Some(s"it names port $port, and the native storage connects to $defaultPort")
       } else {
         None
       }
@@ -157,7 +163,7 @@ private[comet] object IcebergAdlsProperties {
           case ("SharedKey", _) =>
             required(Keys.ACCOUNT_KEY).map(key => Map(AccountName -> account, AccountKey -> key))
           case ("SAS", None) =>
-            required(Keys.SAS_FIXED_TOKEN, _.trim.stripPrefix("?")).map(token =>
+            required(Keys.SAS_FIXED_TOKEN, _.trim.stripPrefix("?").trim).map(token =>
               Map(AccountName -> account, SasToken -> token))
           case ("SAS", Some(provider)) =>
             unsupported(s"ABFS SAS token provider $provider")
@@ -185,7 +191,7 @@ private[comet] object IcebergAdlsProperties {
             } else {
               Right(
                 Map(AccountName -> account) ++
-                  values.get(Keys.CLIENT_ID).filter(_.nonEmpty).map(ClientId -> _))
+                  values.get(Keys.CLIENT_ID).map(_.trim).filter(_.nonEmpty).map(ClientId -> _))
             }
           case ("OAuth", Some(Providers.WORKLOAD_IDENTITY)) =>
             unsupported(

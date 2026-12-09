@@ -3739,7 +3739,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/unikdahal/iceberg-rust?rev=2787c080371fe0bfef668a0f141515693095c912#2787c080371fe0bfef668a0f141515693095c912"
+source = "git+https://github.com/unikdahal/iceberg-rust?rev=3f3ea2ea3928f609ea918235a74f5bc3d3934eda#3f3ea2ea3928f609ea918235a74f5bc3d3934eda"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3797,7 +3797,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.10.1"
-source = "git+https://github.com/unikdahal/iceberg-rust?rev=2787c080371fe0bfef668a0f141515693095c912#2787c080371fe0bfef668a0f141515693095c912"
+source = "git+https://github.com/unikdahal/iceberg-rust?rev=3f3ea2ea3928f609ea918235a74f5bc3d3934eda#3f3ea2ea3928f609ea918235a74f5bc3d3934eda"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3807,7 +3807,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.10.1"
-source = "git+https://github.com/unikdahal/iceberg-rust?rev=2787c080371fe0bfef668a0f141515693095c912#2787c080371fe0bfef668a0f141515693095c912"
+source = "git+https://github.com/unikdahal/iceberg-rust?rev=3f3ea2ea3928f609ea918235a74f5bc3d3934eda#3f3ea2ea3928f609ea918235a74f5bc3d3934eda"
 dependencies = [
  "anyhow",
  "async-trait",

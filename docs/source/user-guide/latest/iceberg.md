@@ -243,7 +243,11 @@ These also fall back to Spark:
 
 - A scan whose data and delete files span more than one ABFS container or account, or that mixes
   `abfs` and `abfss` locations.
-- A location without a container, or whose host is not `<account>.dfs.<suffix>`.
+- A data, delete or metadata location without a container, whose host is not
+  `<account>.dfs.<suffix>`, or that names a port other than the scheme's default.
+- A table whose `FileIO` for the location is neither `HadoopFileIO` nor `ADLSFileIO`, once a
+  `ResolvingFileIO` is resolved and an `EncryptingFileIO` is looked through, such as one behind
+  another wrapper.
 - With a Hadoop-configured `FileIO`, an explicitly set `fs.azure.encryption.*` key, such as a
   customer-provided key, for any account: the native storage would read and write without it.
 - A resolved credential that is blank, such as an empty client secret.
