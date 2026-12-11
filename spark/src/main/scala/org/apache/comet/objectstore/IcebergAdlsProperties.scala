@@ -71,6 +71,8 @@ private[comet] object IcebergAdlsProperties {
 
   private val CredentialProviderPath = "hadoop.security.credential.provider.path"
 
+  private val AlwaysUseHttps = "fs.azure.always.use.https"
+
   private lazy val coreDefaults: Configuration = {
     val conf = new Configuration(false)
     conf.addResource("core-default.xml")
@@ -86,35 +88,86 @@ private[comet] object IcebergAdlsProperties {
   }
 
   /**
-   * Why iceberg-rust cannot open `location`, or None. Its Azure storage takes the container from
-   * the user info, requires a `<account>.dfs.<endpoint suffix>` host, and connects to the
-   * scheme's default port whatever the location names. String-based, like the native parser,
-   * because an Iceberg location may carry characters `java.net.URI` rejects.
+   * The container and account host of an ABFS location, as iceberg-rust's Azure storage reads
+   * them. `store` names what one set of credentials opens, whatever the scheme or default port;
+   * `uri` is the authority alone, for resolving those credentials.
    */
-  def abfsLocationProblem(location: String): Option[String] = {
-    val rest = location.substring(location.indexOf(':') + 1)
+  final case class AbfsAuthority(scheme: String, container: String, host: String) {
+    def store: String = s"$container@$host".toLowerCase(Locale.ROOT)
+    def uri: Either[String, URI] =
+      try Right(new URI(s"$scheme://$container@$host/"))
+      catch {
+        case _: java.net.URISyntaxException =>
+          Left(s"Comet cannot parse the ABFS authority $scheme://$container@$host")
+      }
+  }
+
+  /**
+   * The container and host of `location`, or why iceberg-rust cannot open it: its Azure storage
+   * takes the container from the user info, requires a `<account>.dfs.<endpoint suffix>` host,
+   * and connects to the scheme's default port whatever the location names. String-based, like
+   * the native parser, because an Iceberg location may carry characters `java.net.URI` rejects.
+   */
+  def abfsAuthority(location: String): Either[String, AbfsAuthority] = {
+    val colon = location.indexOf(':')
+    val scheme = location.take(colon.max(0))
+    val rest = location.substring(colon + 1)
     if (!rest.startsWith("//")) {
-      Some("it has no authority")
+      Left("it has no authority")
     } else {
       val authority = rest.drop(2).takeWhile(c => c != '/' && c != '?' && c != '#')
       val at = authority.lastIndexOf('@')
       val container = if (at < 0) "" else authority.take(at).takeWhile(_ != ':')
       val hostAndPort = authority.drop(at + 1)
-      val labels = hostAndPort.takeWhile(_ != ':').split("\\.", -1).toSeq
+      val host = hostAndPort.takeWhile(_ != ':')
+      val labels = host.split("\\.", -1).toSeq
       val port = hostAndPort.dropWhile(_ != ':').drop(1)
-      val defaultPort = if (location.startsWith("abfss:")) "443" else "80"
+      val defaultPort = if (scheme == "abfss") "443" else "80"
       if (container.isEmpty) {
-        Some("it names no container (`<container>@<account>...`)")
+        Left("it names no container (`<container>@<account>...`)")
       } else if (labels.length < 3 || labels.exists(_.isEmpty) ||
         !labels(1).equalsIgnoreCase("dfs")) {
-        Some("its host is not `<account>.dfs.<endpoint suffix>`")
+        Left("its host is not `<account>.dfs.<endpoint suffix>`")
       } else if (port.nonEmpty && port != defaultPort) {
-        Some(s"it names port $port, and the native storage connects to $defaultPort")
+        Left(s"it names port $port, and the native storage connects to $defaultPort")
       } else {
-        None
+        Right(AbfsAuthority(scheme, container, host))
       }
     }
   }
+
+  def abfsLocationProblem(location: String): Option[String] = abfsAuthority(location).swap.toOption
+
+  /** `location`'s scheme and authority without a password, for messages. */
+  def displayAbfsAuthority(location: String): String = {
+    val colon = location.indexOf(':')
+    val authority = location.substring(colon + 1).stripPrefix("//")
+      .takeWhile(c => c != '/' && c != '?' && c != '#')
+    val at = authority.lastIndexOf('@')
+    val container = if (at < 0) "" else authority.take(at).takeWhile(_ != ':') + "@"
+    s"${location.take(colon.max(0))}://$container${authority.drop(at + 1)}"
+  }
+
+  /**
+   * Why native cannot reach an `abfs://` location over the transport the JVM uses, or None.
+   * iceberg-rust reaches `abfs://` over plain HTTP. hadoop-azure uses HTTPS unless
+   * `fs.azure.always.use.https` is false, and `ADLSFileIO` always does: sending the request in
+   * plain text would fail on an account that requires secure transfer, the default, and expose
+   * its credentials on one that does not. `abfss://` is HTTPS on both sides.
+   */
+  def abfsTransportProblem(
+      location: String,
+      hadoopConf: Option[Configuration]): Option[String] =
+    if (!location.startsWith("abfs:")) {
+      None
+    } else if (hadoopConf.exists(!_.getBoolean(AlwaysUseHttps, true))) {
+      None
+    } else {
+      val jvm = if (hadoopConf.isDefined) s"hadoop-azure ($AlwaysUseHttps)" else "ADLSFileIO"
+      Some(
+        s"$jvm reaches abfs:// locations over HTTPS, and Comet's native Iceberg storage over " +
+          "plain HTTP; use abfss://")
+    }
 
   /**
    * The `adls.*` properties for `uri` from the Hadoop configuration, or why the native Iceberg
@@ -223,13 +276,19 @@ private[comet] object IcebergAdlsProperties {
   }
 
   /**
-   * The keys of `fileIOProperties` that `ADLSFileIO` would honour and iceberg-rust would not,
-   * sorted. Names only: the values can be credentials.
+   * The keys of `fileIOProperties` that `ADLSFileIO` would honour and iceberg-rust would not, and
+   * the credential keys whose value is blank, sorted. Names only: the values can be credentials.
    */
   def unsupportedFileIOProperties(fileIOProperties: Map[String, String]): Seq[String] =
-    fileIOProperties.keys.filter { key =>
-      UnsupportedFileIOKeyPrefixes.exists(p => key == p || key.startsWith(p + "."))
-    }.toSeq.sorted
+    fileIOProperties.filter { case (key, value) =>
+      UnsupportedFileIOKeyPrefixes.exists(p => key == p || key.startsWith(p + ".")) ||
+      (isCredentialKey(key) && value.trim.stripPrefix("?").trim.isEmpty)
+    }.keys.toSeq.sorted
+
+  // A blank credential would leave the native storage to fall through to a managed identity.
+  private def isCredentialKey(key: String): Boolean =
+    Seq(AccountKey, JavaSharedKeyAccountKey, SasToken, ClientSecret).contains(key) ||
+      key.startsWith(SasToken + ".")
 
   /**
    * The FileIO properties native receives for an ABFS table, which authenticates as its FileIO
@@ -259,7 +318,7 @@ private[comet] object IcebergAdlsProperties {
    * scan applies to the same key (`oauth_endpoint_parts` in
    * `native/core/src/parquet/objectstore/azure.rs`): the tenant is the segment before the last
    * `oauth2`, or the first segment when there is none, and the authority host is the origin plus
-   * every segment before the tenant.
+   * every segment before the tenant. A path that starts with `oauth2` names no tenant.
    */
   private[comet] def clientCredentials(endpoint: String): Option[(String, String)] = {
     val uri =
@@ -271,7 +330,7 @@ private[comet] object IcebergAdlsProperties {
     val segments = Option(uri.getRawPath).getOrElse("").split('/').drop(1).toSeq
     val oauth2 = segments.lastIndexOf("oauth2")
     val tenantAt = if (oauth2 > 0) oauth2 - 1 else 0
-    segments.lift(tenantAt).filter(_.nonEmpty).map { tenant =>
+    segments.lift(tenantAt).filter(t => t.nonEmpty && oauth2 != 0).map { tenant =>
       val port = if (uri.getPort == -1 || uri.getPort == 443) "" else s":${uri.getPort}"
       val origin = s"https://${uri.getHost.toLowerCase(Locale.ROOT)}$port"
       ((origin +: segments.take(tenantAt)).mkString("/"), tenant)

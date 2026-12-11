@@ -138,6 +138,7 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
     clientCredentials("https://login.microsoftonline.com:443/t3") shouldBe
       Some(("https://login.microsoftonline.com", "t3"))
     clientCredentials("http://login.microsoftonline.com/t1/oauth2/token") shouldBe None
+    clientCredentials("https://login.microsoftonline.com/oauth2/token") shouldBe None
     clientCredentials("https://login.microsoftonline.com/") shouldBe None
     clientCredentials("not a url") shouldBe None
   }
@@ -223,11 +224,31 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
 
     unsupportedFileIOProperties(
       Map(
+        "adls.account-key" -> " ",
+        "adls.shared-key.account.key" -> "k",
+        "adls.sas-token.blank.dfs.core.windows.net" -> "?",
         "adls.token" -> "t",
         "adls.connection-string.acct.dfs.core.windows.net" -> "https://acct.example",
         "adls.sas-token.acct.dfs.core.windows.net" -> "sas",
         "adls.tokens" -> "unrelated")) shouldBe
-      Seq("adls.connection-string.acct.dfs.core.windows.net", "adls.token")
+      Seq(
+        "adls.account-key",
+        "adls.connection-string.acct.dfs.core.windows.net",
+        "adls.sas-token.blank.dfs.core.windows.net",
+        "adls.token")
+  }
+
+  test("abfsTransportProblem - abfs only where the JVM uses plain HTTP too") {
+    val abfs = "abfs://data@acct.dfs.core.windows.net/f"
+    val httpsDefault = new Configuration(false)
+    val http = new Configuration(false)
+    http.set("fs.azure.always.use.https", "false")
+
+    abfsTransportProblem(abfs, Some(httpsDefault)).getOrElse(fail("admitted")) should include(
+      "fs.azure.always.use.https")
+    abfsTransportProblem(abfs, None).getOrElse(fail("admitted")) should include("ADLSFileIO")
+    abfsTransportProblem(abfs, Some(http)) shouldBe None
+    abfsTransportProblem("abfss://data@acct.dfs.core.windows.net/f", None) shouldBe None
   }
 
   test("abfsLocationProblem - container and <account>.dfs.<suffix> host required") {
@@ -251,6 +272,14 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       "abfss:/data/f" -> "authority").foreach { case (location, problem) =>
       abfsLocationProblem(location).getOrElse(fail(s"$location admitted")) should include(problem)
     }
+    abfsAuthority("abfss://data:pw@MyAcct.dfs.core.windows.net:443/p/c=United States/f") match {
+      case Right(authority) =>
+        authority.store shouldBe "data@myacct.dfs.core.windows.net"
+        authority.uri shouldBe Right(new URI("abfss://data@MyAcct.dfs.core.windows.net/"))
+      case Left(problem) => fail(problem)
+    }
+    displayAbfsAuthority("abfss://data:pw@acct.dfs.core.windows.net/f") shouldBe
+      "abfss://data@acct.dfs.core.windows.net"
     isAbfsLocation("abfss://data@acct.dfs.core.windows.net/f") shouldBe true
     isAbfsLocation("ABFSS://data@acct.dfs.core.windows.net/f") shouldBe false
     isAbfsLocation("s3://bucket/f") shouldBe false

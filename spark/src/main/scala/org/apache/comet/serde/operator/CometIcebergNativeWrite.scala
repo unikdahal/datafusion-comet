@@ -23,7 +23,6 @@ import java.lang.reflect.Modifier
 import java.util.Locale
 
 import scala.jdk.CollectionConverters._
-import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
@@ -879,15 +878,21 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       .flatMap { location =>
         IcebergReflection.abfsStorageHadoopConf(ctx.table, location) match {
           case Left(reason) => Some(reason)
-          case Right(None) =>
-            unsupportedSettingsReason(
-              "ADLS FileIO",
-              IcebergAdlsProperties.unsupportedFileIOProperties(ctx.fileIOProperties))
-          case Right(Some(conf)) =>
-            Try(new java.net.URI(location)) match {
-              case Success(uri) =>
-                IcebergAdlsProperties.fromHadoop(conf, uri).swap.toOption
-              case Failure(_) => Some(s"cannot parse the ABFS data location: $location")
+          case Right(hadoopConf) =>
+            IcebergAdlsProperties.abfsTransportProblem(location, hadoopConf).orElse {
+              hadoopConf match {
+                case None =>
+                  unsupportedSettingsReason(
+                    "ADLS FileIO",
+                    IcebergAdlsProperties.unsupportedFileIOProperties(ctx.fileIOProperties))
+                case Some(conf) =>
+                  IcebergAdlsProperties
+                    .abfsAuthority(location)
+                    .flatMap(_.uri)
+                    .flatMap(IcebergAdlsProperties.fromHadoop(conf, _))
+                    .swap
+                    .toOption
+              }
             }
         }
       }
@@ -1531,7 +1536,12 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     val usesAbfsHadoopConf = abfsHadoopConf.isDefined
     val hadoopDerivedProperties =
       if (isAbfsDataLocation) {
-        abfsHadoopConf.map(IcebergAdlsProperties.fromHadoop(_, dataUri)) match {
+        abfsHadoopConf.map { conf =>
+          IcebergAdlsProperties
+            .abfsAuthority(dataLocation)
+            .flatMap(_.uri)
+            .flatMap(IcebergAdlsProperties.fromHadoop(conf, _))
+        } match {
           case None => Map.empty[String, String]
           case Some(Right(properties)) => properties
           case Some(Left(reason)) => throw new IllegalStateException(reason)

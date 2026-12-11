@@ -243,6 +243,9 @@ These also fall back to Spark:
 
 - A scan whose data and delete files span more than one ABFS container or account. `abfs` and
   `abfss` locations of the same container count as one.
+- An `abfs://` location, unless the table's `FileIO` is Hadoop-configured with
+  `fs.azure.always.use.https=false`. iceberg-rust reaches `abfs://` over plain HTTP, while
+  hadoop-azure uses HTTPS by default and `ADLSFileIO` always does. Use `abfss://`.
 - A data, delete or metadata location without a container, whose host is not
   `<account>.dfs.<suffix>`, or that names a port other than the scheme's default.
 - A table whose `FileIO` for the location is neither `HadoopFileIO` nor `ADLSFileIO`, once a
@@ -252,7 +255,7 @@ These also fall back to Spark:
   customer-provided key, for any account, including one held in a Hadoop credential provider: the
   native storage would read and write without it. A credential provider whose entries cannot be
   listed falls back too.
-- A resolved credential that is blank, such as an empty client secret.
+- A credential that is blank, such as an empty client secret, from either source.
 - With any other `FileIO`, the properties `adls.connection-string.<account>` (iceberg-java's
   endpoint override), `adls.token` and `adls.token-credential-provider`, which iceberg-rust does not
   read.

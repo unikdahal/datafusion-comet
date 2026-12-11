@@ -929,9 +929,26 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     val (claimed, reasons) = planIcebergScanOverHdfs(
       Seq(
         s"$abfsPrefix/t/1.parquet",
-        "abfs://data@ACCT.dfs.core.windows.net:80/t/2.parquet"),
+        "abfss://data@ACCT.dfs.core.windows.net:443/t/2.parquet"),
       metadataPrefix = abfsPrefix)
-    assert(claimed.nonEmpty, s"one container through abfs and abfss must be claimed: $reasons")
+    assert(
+      claimed.nonEmpty,
+      s"one container, whatever its case or default port, must be claimed: $reasons")
+  }
+
+  test("iceberg abfs scan: plain-HTTP abfs is read natively only without always.use.https") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val files = Seq(s"$abfsPrefix/t/1.parquet", "abfs://data@acct.dfs.core.windows.net/t/2.parquet")
+    val (claimed, reasons) = planIcebergScanOverHdfs(files, metadataPrefix = abfsPrefix)
+    assert(
+      claimed.isEmpty && abfsReasonsMatching(reasons, "use abfss://"),
+      s"abfs:// over HTTPS in the JVM must fall back: $reasons")
+
+    val (claimedHttp, httpReasons) = planIcebergScanOverHdfs(
+      files,
+      catalogProps = Seq("hadoop.fs.azure.always.use.https" -> "false"),
+      metadataPrefix = abfsPrefix)
+    assert(claimedHttp.nonEmpty, s"abfs:// over HTTP on both sides must be claimed: $httpReasons")
   }
 
   test("iceberg abfss scan: catalog hadoop.* credentials reach native, FileIO adls.* do not") {

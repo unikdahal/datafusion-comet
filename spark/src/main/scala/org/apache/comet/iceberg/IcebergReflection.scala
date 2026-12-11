@@ -656,6 +656,18 @@ object IcebergReflection extends Logging {
       }
     }
 
+  /** The table's base location, `Table.location()`. */
+  def getTableLocation(table: Any): Option[String] =
+    try {
+      findMethodInHierarchy(table.getClass, "location").flatMap { m =>
+        Option(m.invoke(table)).map(_.toString)
+      }
+    } catch {
+      case e: Exception =>
+        logError(s"Iceberg reflection failure: could not read the table location: $e")
+        None
+    }
+
   /**
    * The Hadoop configuration the FileIO that opens `location` authenticates with, for an ABFS
    * table: `Right(Some)` for a `HadoopFileIO`, `Right(None)` for an `ADLSFileIO`, which reads its
