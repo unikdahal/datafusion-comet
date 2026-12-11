@@ -28,17 +28,19 @@ import java.util.concurrent.atomic.AtomicLong
 import scala.util.Random
 
 import org.apache.commons.io.FileUtils
+import org.apache.iceberg.{DataFiles, FileFormat, Table}
 import org.apache.spark.SparkConf
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{CometTestBase, SaveMode}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.comet.{CometIcebergNativeScanExec, CometIcebergWriteExec, CometScanExec, CometScanUtils}
+import org.apache.spark.sql.comet.{CometBatchScanExec, CometIcebergNativeScanExec, CometIcebergWriteExec, CometScanExec, CometScanUtils}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile}
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
 
-import org.apache.comet.{CometConf, CometIcebergTestBase, ExtendedExplainInfo, NativeBase}
-import org.apache.comet.hadoop.fs.{FakeHdfsAuthorityFileSystem, FakeHDFSFileSystem, FakeHdfsSchemeFileSystem, FakeWasbSchemeFileSystem}
+import org.apache.comet.{CometConf, CometExplainInfo, CometIcebergTestBase, ExtendedExplainInfo, NativeBase}
+import org.apache.comet.hadoop.fs.{FakeAbfsFileSystem, FakeHdfsAuthorityFileSystem, FakeHDFSFileSystem, FakeHdfsSchemeFileSystem, FakeWasbSchemeFileSystem}
 import org.apache.comet.iceberg.IcebergStorageSchemes
 import org.apache.comet.objectstore.NativeConfig
 
@@ -66,6 +68,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     // Back `wasb` with a local FS so an Iceberg table can live under a `wasb://` warehouse. The
     // native Iceberg storage factory has no arm for it, so that scan must be DECLINED, not claimed.
     conf.set("spark.hadoop.fs.wasb.impl", classOf[FakeWasbSchemeFileSystem].getName)
+    // Back `abfss` with a local FS so an Iceberg table can live under an `abfss://` warehouse.
+    conf.set("spark.hadoop.fs.abfss.impl", classOf[FakeAbfsFileSystem].getName)
     // Intentionally NOT setting CometConf.COMET_LIBHDFS_SCHEMES -- `fake` is not natively readable,
     // and `hdfs` must still be claimed by default (mirrors the native `is_hdfs_scheme` default).
     conf
@@ -142,7 +146,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     // The lazy sets must be what the JNI probe answers, not an empty set from a load that ran
     // before the library was ready. `oss` is read-only (no `oss.*` property forwarding for
     // writes) and `memory` is write-only (a fresh in-process store per FileIO, so a read finds
-    // nothing); the Azure schemes and `gcs` have no storage factory arm at all.
+    // nothing); `wasb`, `wasbs` and `gcs` have no storage factory arm at all.
     assume(NativeBase.isLoaded, "Comet native library not loaded")
     val read = IcebergStorageSchemes.read
     val write = IcebergStorageSchemes.write
@@ -160,7 +164,15 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(
       !read.contains("memory"),
       s"memory must not be in the native read schemes ${read.toSeq.sorted}")
-    Seq("abfs", "abfss", "wasb", "wasbs", "gcs").foreach { scheme =>
+    Seq("abfs", "abfss").foreach { scheme =>
+      assert(
+        read.contains(scheme),
+        s"$scheme must be in the native read schemes ${read.toSeq.sorted}")
+      assert(
+        write.contains(scheme),
+        s"$scheme must be in the native write schemes ${write.toSeq.sorted}")
+    }
+    Seq("wasb", "wasbs", "gcs").foreach { scheme =>
       assert(
         !read.contains(scheme),
         s"$scheme must not be in the native read schemes ${read.toSeq.sorted}")
@@ -172,7 +184,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
 
   test("iceberg gate: builtin allowlist admitted, unbuildable schemes rejected") {
     // The Iceberg gate is the allowlist the native storage factory publishes over JNI. Narrower
-    // than the Parquet gate: object_store recognizes http and the Azure schemes, but the native
+    // than the Parquet gate: object_store recognizes http and the WASB schemes, but the native
     // Iceberg storage factory has no arm for them, so reject up-front rather than fail at
     // execution. `memory` is write-only (a fresh in-process store per FileIO holds no table), and
     // the built-in set matches verbatim because native opens a location by its raw scheme.
@@ -181,7 +193,9 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       "s3://bucket/key.parquet",
       "s3a://bucket/key.parquet",
       "gs://bucket/key.parquet",
-      "oss://bucket/key.parquet").foreach { u =>
+      "oss://bucket/key.parquet",
+      "abfs://container@acct.dfs.core.windows.net/key.parquet",
+      "abfss://container@acct.dfs.core.windows.net/key.parquet").foreach { u =>
       assert(
         CometScanRule.isIcebergReadableScheme(new URI(u), Set.empty),
         s"$u must be iceberg-readable; icebergReadableSchemes has regressed")
@@ -192,8 +206,6 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       "File:///tmp/key.parquet",
       "http://bucket.example.com/key.parquet",
       "https://bucket.example.com/key.parquet",
-      "abfs://container@acct/key.parquet",
-      "abfss://container@acct/key.parquet",
       "wasb://container@acct/key.parquet",
       "wasbs://container@acct/key.parquet").foreach { u =>
       assert(
@@ -288,6 +300,75 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(
       !openable("blob:///bucket/k.parquet", Set.empty),
       "without opt-in, blob gets no bucket promotion, so a hostless blob location is unopenable")
+  }
+
+  test("iceberg on abfss: claimed through HadoopFileIO, declined with an ABFS encryption key") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { dir =>
+      val warehouse = s"abfss://data@acct.dfs.core.windows.net${dir.getAbsolutePath}/warehouse"
+      val icebergConfs = Seq(
+        "spark.sql.catalog.abfs_catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.abfs_catalog.type" -> "hadoop",
+        "spark.sql.catalog.abfs_catalog.warehouse" -> warehouse,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true")
+      withSQLConf(icebergConfs: _*) {
+        spark.sql("CREATE TABLE abfs_catalog.db.t (id INT, name STRING) USING iceberg")
+        try {
+          withSQLConf(CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false") {
+            spark.sql("INSERT INTO abfs_catalog.db.t VALUES (1, 'Alice'), (2, 'Bob')")
+          }
+          // Planned only: executing would reach Azure. No ABFS authentication is configured, so
+          // the scan is claimed and native would try a managed identity.
+          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+            val plan = spark.sql("SELECT * FROM abfs_catalog.db.t").queryExecution.executedPlan
+            assert(
+              plan.collect { case s: CometIcebergNativeScanExec => s }.nonEmpty,
+              s"an abfss table read through HadoopFileIO must be claimed:\n$plan")
+          }
+        } finally {
+          spark.sql("DROP TABLE abfs_catalog.db.t")
+        }
+      }
+
+      // A customer-provided key the native storage cannot apply declines the scan and the write.
+      val encryptionKey = "fs.azure.encryption.encoded.client-provided-key"
+      withSQLConf(
+        icebergConfs.map {
+          case ("spark.sql.catalog.abfs_catalog", v) => "spark.sql.catalog.abfs_cpk" -> v
+          case (k, v) if k.startsWith("spark.sql.catalog.abfs_catalog.") =>
+            k.replace("abfs_catalog", "abfs_cpk") -> v
+          case other => other
+        } ++ Seq(
+          encryptionKey -> "c2VjcmV0LWtleS0xMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
+          CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+          CometConf.COMET_ICEBERG_WRITE_SPLIT_OPERATOR_ENABLED.key -> "true",
+          CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true"): _*) {
+        spark.sql("CREATE TABLE abfs_cpk.db.t (id INT, name STRING) USING iceberg")
+        try {
+          val insertPlans = capturePlans(spark) {
+            spark.sql("INSERT INTO abfs_cpk.db.t VALUES (1, 'Alice'), (2, 'Bob')")
+          }
+          assert(
+            insertPlans
+              .flatMap(_.collectWithSubqueries { case w: CometIcebergWriteExec => w })
+              .isEmpty,
+            s"the write must fall back:\n${insertPlans.mkString("\n--\n")}")
+          val writeReasons = insertPlans.flatMap(new ExtendedExplainInfo().getFallbackReasons)
+          assert(
+            writeReasons.exists(_.contains(encryptionKey)),
+            s"the write must be declined for the encryption key, got: $writeReasons")
+
+          val (_, cometPlan) = checkSparkAnswerAndFallbackReason(
+            "SELECT * FROM abfs_cpk.db.t ORDER BY id",
+            encryptionKey)
+          assert(cometPlan.collect { case s: CometIcebergNativeScanExec => s }.isEmpty)
+        } finally {
+          spark.sql("DROP TABLE abfs_cpk.db.t")
+        }
+      }
+    }
   }
 
   test("iceberg scan and write decline a wasb table instead of failing at execution") {
@@ -740,6 +821,168 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
         2 -> Seq("s3a://b/4.csv")))
     assert(split.flatMap(_.files.map(_.partitionValues.getInt(0))) == Seq(1, 3, 2, 4))
   }
+
+  // --- Iceberg scans over ABFS ---------------------------------------------------------------
+  //
+  // Planner-level: a real CometScanRule over a real Iceberg table whose data files are registered
+  // in the manifests with the paths the test names. Planning reads manifests, never the data
+  // files, so nothing is executed.
+
+  /**
+   * Plans `SELECT id` over an Iceberg table whose data files sit at `dataFiles`, applies
+   * `CometScanRule` with native Iceberg scans enabled, and returns the scans the rule claimed
+   * plus the fallback reasons it left on the ones it declined. `catalogProps` are set on the
+   * catalog before its first use, so its FileIO is built with them. The warehouse, and so the
+   * table metadata, sits under `metadataPrefix`; an empty prefix leaves it on the local
+   * filesystem.
+   */
+  private def planIcebergScan(
+      dataFiles: Seq[String],
+      catalogProps: Seq[(String, String)] = Seq.empty,
+      metadataPrefix: String): (Seq[CometBatchScanExec], Set[String]) = {
+    // A catalog of its own, so no test reads another's cached catalog or warehouse.
+    val catalog = s"abfs_gate_${UUID.randomUUID().toString.take(8)}"
+    var claimed = Seq.empty[CometBatchScanExec]
+    var reasons = Set.empty[String]
+    val catalogConfs = catalogProps.map { case (k, v) => s"spark.sql.catalog.$catalog.$k" -> v }
+    withTempIcebergDir { dir =>
+      val confs = Seq(
+        s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+        s"spark.sql.catalog.$catalog.type" -> "hadoop",
+        s"spark.sql.catalog.$catalog.warehouse" ->
+          s"$metadataPrefix${dir.getAbsolutePath}/warehouse") ++ catalogConfs
+      withSQLConf(confs: _*) {
+        spark.sql(s"CREATE TABLE $catalog.db.t (id INT) USING iceberg")
+        val table = loadIcebergTable(spark, catalog, "db", "t").asInstanceOf[Table]
+        val append = table.newAppend()
+        dataFiles.foreach { path =>
+          append.appendFile(
+            DataFiles
+              .builder(table.spec())
+              .withPath(path)
+              .withFormat(FileFormat.PARQUET)
+              .withFileSizeInBytes(1024)
+              .withRecordCount(1)
+              .build())
+        }
+        append.commit()
+
+        // The Spark plan first, with Comet off, then the rule alone: no execution.
+        var sparkPlan: SparkPlan = null
+        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+          sparkPlan = spark.sql(s"SELECT id FROM $catalog.db.t").queryExecution.executedPlan
+        }
+        withSQLConf(
+          CometConf.COMET_ENABLED.key -> "true",
+          CometConf.COMET_EXEC_ENABLED.key -> "true",
+          CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+          val transformed = CometScanRule(spark).apply(stripAQEPlan(sparkPlan))
+          claimed = transformed.collect { case s: CometBatchScanExec => s }
+          reasons = transformed
+            .collect { case s: BatchScanExec =>
+              s.getTagValue(CometExplainInfo.FALLBACK_REASONS).getOrElse(Set.empty[String])
+            }
+            .flatten
+            .toSet
+        }
+      }
+    }
+    (claimed, reasons)
+  }
+
+  private val abfsPrefix = "abfss://data@acct.dfs.core.windows.net"
+
+  private def abfsReasonsMatching(reasons: Set[String], text: String): Boolean =
+    reasons.exists(_.contains(text))
+
+  test("iceberg abfss scan: one store per scan, abfs and abfss of a container are one store") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val (_, multi) = planIcebergScan(
+      Seq(s"$abfsPrefix/t/1.parquet", "abfss://other@acct.dfs.core.windows.net/t/2.parquet"),
+      metadataPrefix = abfsPrefix)
+    assert(
+      abfsReasonsMatching(multi, "more than one ABFS container or account"),
+      s"two containers must fall back: $multi")
+
+    val (claimed, reasons) = planIcebergScan(
+      Seq(s"$abfsPrefix/t/1.parquet", "abfss://data@ACCT.dfs.core.windows.net:443/t/2.parquet"),
+      metadataPrefix = abfsPrefix)
+    assert(
+      claimed.nonEmpty,
+      s"one container, whatever its case or default port, must be claimed: $reasons")
+  }
+
+  test("iceberg abfs scan: plain-HTTP abfs is read natively only without always.use.https") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val files =
+      Seq(s"$abfsPrefix/t/1.parquet", "abfs://data@acct.dfs.core.windows.net/t/2.parquet")
+    val (claimed, reasons) = planIcebergScan(files, metadataPrefix = abfsPrefix)
+    assert(
+      claimed.isEmpty && abfsReasonsMatching(reasons, "use abfss://"),
+      s"abfs:// over HTTPS in the JVM must fall back: $reasons")
+
+    val (claimedHttp, httpReasons) = planIcebergScan(
+      files,
+      catalogProps = Seq("hadoop.fs.azure.always.use.https" -> "false"),
+      metadataPrefix = abfsPrefix)
+    assert(claimedHttp.nonEmpty, s"abfs:// over HTTP on both sides must be claimed: $httpReasons")
+  }
+
+  test("iceberg abfss scan: catalog hadoop.* credentials reach native, FileIO adls.* do not") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val accountKey = "c2VjcmV0LWtleS0xMjM0NQ=="
+    val (claimed, reasons) = planIcebergScan(
+      Seq(s"$abfsPrefix/t/1.parquet"),
+      catalogProps = Seq(
+        "hadoop.fs.azure.account.key.acct.dfs.core.windows.net" -> accountKey,
+        "adls.sas-token.acct.dfs.core.windows.net" -> "sv=1&sig=ignored"),
+      metadataPrefix = abfsPrefix)
+    assert(claimed.size == 1, s"the scan must be claimed: $reasons")
+    val adls = claimed.head.nativeIcebergScanMetadata.get.catalogProperties.filter {
+      case (k, _) => k.startsWith("adls.")
+    }
+    assert(adls == Map("adls.account-name" -> "acct", "adls.account-key" -> accountKey))
+  }
+
+  test("iceberg abfss scan: an empty scan is declined for an ABFS encryption key") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val key = "fs.azure.encryption.encoded.client-provided-key"
+    val (claimed, reasons) = planIcebergScan(
+      Seq.empty,
+      catalogProps = Seq(s"hadoop.$key" -> "c2VjcmV0"),
+      metadataPrefix = abfsPrefix)
+    assert(claimed.isEmpty && abfsReasonsMatching(reasons, key), s"got: $reasons")
+  }
+
+  test("iceberg abfss scan: a data file without a dfs host is declined") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val (claimed, reasons) = planIcebergScan(
+      Seq("abfss://data@acct.blob.core.windows.net/t/1.parquet"),
+      metadataPrefix = abfsPrefix)
+    assert(
+      claimed.isEmpty && abfsReasonsMatching(reasons, "cannot open the ABFS location"),
+      s"got: $reasons")
+  }
+
+  test("iceberg abfss scan: ABFS mixed with another storage is declined") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val mix = "mixes ABFS with other storage"
+    val (claimedS3, s3Reasons) = planIcebergScan(
+      Seq(s"$abfsPrefix/t/1.parquet", "s3a://bucket/t/2.parquet"),
+      metadataPrefix = abfsPrefix)
+    assert(claimedS3.isEmpty && abfsReasonsMatching(s3Reasons, mix), s"got: $s3Reasons")
+
+    val (claimedLocal, localReasons) =
+      planIcebergScan(Seq(s"$abfsPrefix/t/1.parquet"), metadataPrefix = "")
+    assert(claimedLocal.isEmpty && abfsReasonsMatching(localReasons, mix), s"got: $localReasons")
+
+    val (claimedOnAbfs, onAbfsReasons) =
+      planIcebergScan(Seq("s3a://bucket/t/1.parquet"), metadataPrefix = abfsPrefix)
+    assert(
+      claimedOnAbfs.isEmpty && abfsReasonsMatching(onAbfsReasons, mix),
+      s"got: $onAbfsReasons")
+  }
+
 }
 
 /** A store key that counts the calls to its `equals`. */
