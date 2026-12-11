@@ -87,8 +87,8 @@ aws-sdk-sts = { version = "1.114.0", default-features = false }
 # version requirement once a release ships on arrow 59. Bump policy: #5645.
 # This revision is iceberg-rust de0a6ac plus per-account `adls.sas-token.<account>`
 # support, on branch feat/azure-iceberg-comet-pin of unikdahal/iceberg-rust.
-iceberg = { git = "https://github.com/unikdahal/iceberg-rust", rev = "3f3ea2ea3928f609ea918235a74f5bc3d3934eda" }
-iceberg-storage-opendal = { git = "https://github.com/unikdahal/iceberg-rust", rev = "3f3ea2ea3928f609ea918235a74f5bc3d3934eda", features = ["opendal-memory", "opendal-fs", "opendal-s3", "opendal-gcs", "opendal-oss", "opendal-azdls", "opendal-hdfs-native"] }
+iceberg = { git = "https://github.com/unikdahal/iceberg-rust", rev = "0b5cdb5cf9f7825412ac4fc7ee3167341b804342" }
+iceberg-storage-opendal = { git = "https://github.com/unikdahal/iceberg-rust", rev = "0b5cdb5cf9f7825412ac4fc7ee3167341b804342", features = ["opendal-memory", "opendal-fs", "opendal-s3", "opendal-gcs", "opendal-oss", "opendal-azdls", "opendal-hdfs-native"] }
 reqsign-core = "3"
 
 [profile.release]

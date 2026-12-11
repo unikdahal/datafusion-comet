@@ -72,6 +72,10 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       uri,
       Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> imds, Keys.CLIENT_ID -> " "))
     ) shouldBe Right(Map(AccountName -> "myacct"))
+    translate(
+      uri,
+      Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> imds, Keys.MSI_TENANT -> "t"))
+    ).swap.getOrElse(fail("tenant admitted")) should include(Keys.MSI_TENANT)
 
     val custom = translate(
       uri,
@@ -163,6 +167,35 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
     } finally {
       FileUtils.deleteDirectory(dir.toFile)
     }
+  }
+
+  test("fromHadoop - an encryption key held only in a credential provider falls back") {
+    val dir = Files.createTempDirectory("iceberg-adls")
+    try {
+      val conf = new Configuration(false)
+      conf.set(
+        CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH,
+        s"jceks://file${dir.resolve("creds.jceks").toUri.getRawPath}")
+      val provider = CredentialProviderFactory.getProviders(conf).get(0)
+      val alias = "fs.azure.encryption.encoded.client-provided-key.myacct.dfs.core.windows.net"
+      provider.createCredentialEntry(alias, "c2VjcmV0LWtleQ==".toCharArray)
+      provider.flush()
+
+      val reason = fromHadoop(conf, new URI("abfss://data@myacct.dfs.core.windows.net/f"))
+        .swap
+        .getOrElse(fail("an encryption key in a keystore was admitted"))
+      reason should include(alias)
+      reason should not include "c2VjcmV0LWtleQ=="
+    } finally {
+      FileUtils.deleteDirectory(dir.toFile)
+    }
+  }
+
+  test("fromHadoop - a credential provider that cannot be listed falls back") {
+    val conf = new Configuration(false)
+    conf.set(CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH, "unknownscheme://nowhere/x")
+    fromHadoop(conf, uri).swap.getOrElse(fail("admitted")) should include(
+      CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH)
   }
 
   test("fromHadoop - encryption settings fall back and name only the keys") {

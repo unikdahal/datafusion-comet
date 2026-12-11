@@ -1433,8 +1433,12 @@ mod tests {
             ("adls.account-name".to_string(), "acct".to_string()),
             ("adls.sas-token.acct".to_string(), "sv=1&sig=x".to_string()),
         ]);
-        for scheme in ["abfs", "abfss"] {
-            let path = format!("{scheme}://data@acct.dfs.core.windows.net/db/t/metadata/v1.json");
+        for (scheme, host) in [
+            ("abfs", "acct.dfs.core.windows.net"),
+            ("abfss", "acct.dfs.core.windows.net"),
+            ("abfss", "ACCT.DFS.core.windows.net"),
+        ] {
+            let path = format!("{scheme}://data@{host}/db/t/metadata/v1.json");
             for mode in [AccessMode::Read, AccessMode::Write] {
                 let (file_io, _) = build_file_io(&properties, &path, "test_cat", mode)
                     .unwrap_or_else(|e| panic!("{scheme} {mode:?}: {e}"));

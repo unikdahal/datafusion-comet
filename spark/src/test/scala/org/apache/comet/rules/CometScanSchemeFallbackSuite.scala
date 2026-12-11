@@ -908,6 +908,68 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     (claimed, reasons)
   }
 
+  // --- Iceberg scans over ABFS: the same planner-level harness, on the fake `abfss` FS ---------
+
+  private val abfsPrefix = "abfss://data@acct.dfs.core.windows.net"
+
+  private def abfsReasonsMatching(reasons: Set[String], text: String): Boolean =
+    reasons.exists(_.contains(text))
+
+  test("iceberg abfss scan: one store per scan, abfs and abfss of a container are one store") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val (_, multi) = planIcebergScanOverHdfs(
+      Seq(
+        s"$abfsPrefix/t/1.parquet",
+        "abfss://other@acct.dfs.core.windows.net/t/2.parquet"),
+      metadataPrefix = abfsPrefix)
+    assert(
+      abfsReasonsMatching(multi, "more than one ABFS container or account"),
+      s"two containers must fall back: $multi")
+
+    val (claimed, reasons) = planIcebergScanOverHdfs(
+      Seq(
+        s"$abfsPrefix/t/1.parquet",
+        "abfs://data@ACCT.dfs.core.windows.net:80/t/2.parquet"),
+      metadataPrefix = abfsPrefix)
+    assert(claimed.nonEmpty, s"one container through abfs and abfss must be claimed: $reasons")
+  }
+
+  test("iceberg abfss scan: catalog hadoop.* credentials reach native, FileIO adls.* do not") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val accountKey = "c2VjcmV0LWtleS0xMjM0NQ=="
+    val (claimed, reasons) = planIcebergScanOverHdfs(
+      Seq(s"$abfsPrefix/t/1.parquet"),
+      catalogProps = Seq(
+        "hadoop.fs.azure.account.key.acct.dfs.core.windows.net" -> accountKey,
+        "adls.sas-token.acct.dfs.core.windows.net" -> "sv=1&sig=ignored"),
+      metadataPrefix = abfsPrefix)
+    assert(claimed.size == 1, s"the scan must be claimed: $reasons")
+    val adls = claimed.head.nativeIcebergScanMetadata.get.catalogProperties.filter {
+      case (k, _) => k.startsWith("adls.")
+    }
+    assert(adls == Map("adls.account-name" -> "acct", "adls.account-key" -> accountKey))
+  }
+
+  test("iceberg abfss scan: an empty scan is declined for an ABFS encryption key") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val key = "fs.azure.encryption.encoded.client-provided-key"
+    val (claimed, reasons) = planIcebergScanOverHdfs(
+      Seq.empty,
+      catalogProps = Seq(s"hadoop.$key" -> "c2VjcmV0"),
+      metadataPrefix = abfsPrefix)
+    assert(claimed.isEmpty && abfsReasonsMatching(reasons, key), s"got: $reasons")
+  }
+
+  test("iceberg abfss scan: a data file without a dfs host is declined") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val (claimed, reasons) = planIcebergScanOverHdfs(
+      Seq("abfss://data@acct.blob.core.windows.net/t/1.parquet"),
+      metadataPrefix = abfsPrefix)
+    assert(
+      claimed.isEmpty && abfsReasonsMatching(reasons, "cannot open the ABFS location"),
+      s"got: $reasons")
+  }
+
   /**
    * Sets `entries` on the live SparkConf for `f`: the configuration the SparkContext launched its
    * executors with, which `CometScanRule` reads for `spark.executorEnv.*`, as opposed to the

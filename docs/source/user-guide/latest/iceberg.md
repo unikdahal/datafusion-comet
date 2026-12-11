@@ -227,29 +227,31 @@ authenticate as the table's `FileIO` does for its data location, from one source
   the account replaces the other credentials, as in iceberg-java. The Hadoop configuration is
   ignored.
 
-| Hadoop mechanism                                    | Native reader and writer                                                                              |
-| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `SharedKey`                                         | Supported                                                                                             |
-| `SAS` with the fixed token                          | Supported                                                                                             |
-| `OAuth` with `ClientCredsTokenProvider`             | Supported. The endpoint must be `https`; the tenant and authority host come from its path             |
-| `OAuth` with `MsiTokenProvider`                     | Supported at the default IMDS endpoint (`http://169.254.169.254/metadata/identity/oauth2/token`) only |
-| `OAuth` with `WorkloadIdentityTokenProvider`        | Falls back to Spark: the OpenDAL release iceberg-rust uses does not read the federated token file     |
-| Any other provider class, auth type or SAS provider | Falls back to Spark                                                                                   |
+| Hadoop mechanism                                    | Native reader and writer                                                                                                                          |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SharedKey`                                         | Supported                                                                                                                                         |
+| `SAS` with the fixed token                          | Supported                                                                                                                                         |
+| `OAuth` with `ClientCredsTokenProvider`             | Supported. The endpoint must be `https`; the tenant and authority host come from its path                                                         |
+| `OAuth` with `MsiTokenProvider`                     | Supported at the default IMDS endpoint (`http://169.254.169.254/metadata/identity/oauth2/token`) and without `fs.azure.account.oauth2.msi.tenant` |
+| `OAuth` with `WorkloadIdentityTokenProvider`        | Falls back to Spark: the OpenDAL release iceberg-rust uses does not read the federated token file                                                 |
+| Any other provider class, auth type or SAS provider | Falls back to Spark                                                                                                                               |
 
 When the source in use holds no credentials, the storage tries a managed identity at the default
 IMDS endpoint. Unlike the Parquet scan, it does not read the `AZURE_*` environment variables.
 
 These also fall back to Spark:
 
-- A scan whose data and delete files span more than one ABFS container or account, or that mixes
-  `abfs` and `abfss` locations.
+- A scan whose data and delete files span more than one ABFS container or account. `abfs` and
+  `abfss` locations of the same container count as one.
 - A data, delete or metadata location without a container, whose host is not
   `<account>.dfs.<suffix>`, or that names a port other than the scheme's default.
 - A table whose `FileIO` for the location is neither `HadoopFileIO` nor `ADLSFileIO`, once a
   `ResolvingFileIO` is resolved and an `EncryptingFileIO` is looked through, such as one behind
   another wrapper.
 - With a Hadoop-configured `FileIO`, an explicitly set `fs.azure.encryption.*` key, such as a
-  customer-provided key, for any account: the native storage would read and write without it.
+  customer-provided key, for any account, including one held in a Hadoop credential provider: the
+  native storage would read and write without it. A credential provider whose entries cannot be
+  listed falls back too.
 - A resolved credential that is blank, such as an empty client secret.
 - With any other `FileIO`, the properties `adls.connection-string.<account>` (iceberg-java's
   endpoint override), `adls.token` and `adls.token-credential-provider`, which iceberg-rust does not

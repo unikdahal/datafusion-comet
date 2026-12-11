@@ -468,4 +468,31 @@ class IcebergReflectionSuite extends AnyFunSuite {
   class ThrowingEqualityIdsFile {
     def equalityFieldIds(): java.util.List[Integer] = throw new RuntimeException("boom")
   }
+
+  /** A table whose `io()` returns `fileIO`. */
+  class IoTable(fileIO: FileIO) {
+    def io(): FileIO = fileIO
+  }
+
+  test("abfsStorageHadoopConf follows HadoopFileIO through EncryptingFileIO, rejects others") {
+    val location = "abfss://data@acct.dfs.core.windows.net/db/t/data/f.parquet"
+    val conf = new org.apache.hadoop.conf.Configuration(false)
+    val hadoopIO = new org.apache.iceberg.hadoop.HadoopFileIO(conf)
+
+    val direct = IcebergReflection.abfsStorageHadoopConf(new IoTable(hadoopIO), location)
+    assert(direct.exists(_.isDefined), s"HadoopFileIO: $direct")
+
+    val encrypting = org.apache.iceberg.encryption.EncryptingFileIO.combine(
+      hadoopIO,
+      org.apache.iceberg.encryption.PlaintextEncryptionManager.instance())
+    val wrapped = IcebergReflection.abfsStorageHadoopConf(new IoTable(encrypting), location)
+    assert(wrapped.exists(_.isDefined), s"EncryptingFileIO(HadoopFileIO): $wrapped")
+
+    val other = IcebergReflection.abfsStorageHadoopConf(
+      new IoTable(new org.apache.iceberg.inmemory.InMemoryFileIO()),
+      location)
+    assert(
+      other.swap.exists(_.contains("InMemoryFileIO")),
+      s"an unknown FileIO must be a reason to fall back: $other")
+  }
 }

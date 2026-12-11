@@ -25,6 +25,7 @@ import java.util.Locale
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.security.alias.CredentialProviderFactory
 
 import org.apache.comet.objectstore.AbfsAuthResolver.{Declined, Failed, Keys, Outcome, Providers, Resolved, Unconfigured}
 
@@ -121,8 +122,18 @@ private[comet] object IcebergAdlsProperties {
    * that names no ABFS authentication yields no properties without loading hadoop-azure, so a
    * table read through `ADLSFileIO` does not need it on the classpath.
    */
-  def fromHadoop(hadoopConf: Configuration, uri: URI): Either[String, Map[String, String]] = {
-    val encryption = explicitKeys(hadoopConf, key => key.startsWith(EncryptionKeyPrefix))
+  def fromHadoop(hadoopConf: Configuration, uri: URI): Either[String, Map[String, String]] =
+    credentialProviderAliases(hadoopConf).flatMap { aliases =>
+      val encryption =
+        (explicitKeys(hadoopConf, _.startsWith(EncryptionKeyPrefix)) ++
+          aliases.filter(_.startsWith(EncryptionKeyPrefix))).distinct.sorted
+      resolveUnlessEncrypted(hadoopConf, uri, encryption)
+    }
+
+  private def resolveUnlessEncrypted(
+      hadoopConf: Configuration,
+      uri: URI,
+      encryption: Seq[String]): Either[String, Map[String, String]] = {
     if (encryption.nonEmpty) {
       Left(
         "Comet's native Iceberg storage cannot apply ABFS encryption settings " +
@@ -184,10 +195,17 @@ private[comet] object IcebergAdlsProperties {
                   s"the OAuth client credentials endpoint in ${Keys.CLIENT_ENDPOINT} " +
                     "(it must be an https URL whose path names the tenant)")
             }
+          // OpenDAL's azdls before 0.60 hands `adls.client-id` to its IMDS provider, as
+          // AZURE_CLIENT_ID in an environment built from the config alone. From 0.60 it reads the
+          // process environment and passes the client id to the client-secret provider only, so
+          // bumping OpenDAL in iceberg-rust changes which identity this resolves to.
           case ("OAuth", Some(Providers.MSI)) =>
             val endpoint = values.getOrElse(Keys.MSI_ENDPOINT, DefaultImdsEndpoint)
             if (endpoint.stripSuffix("/") != DefaultImdsEndpoint) {
               unsupported(s"a managed identity endpoint other than $DefaultImdsEndpoint")
+            } else if (values.get(Keys.MSI_TENANT).exists(_.trim.nonEmpty)) {
+              // Hadoop adds the tenant's authority to the IMDS request; OpenDAL cannot.
+              unsupported(s"a managed identity tenant (${Keys.MSI_TENANT})")
             } else {
               Right(
                 Map(AccountName -> account) ++
@@ -263,6 +281,27 @@ private[comet] object IcebergAdlsProperties {
   /** The storage account: the first label of the URI host. */
   private[comet] def accountName(uri: URI): String =
     Option(uri.getHost).getOrElse("").takeWhile(_ != '.').toLowerCase(Locale.ROOT)
+
+  /**
+   * The aliases (names, never values) the Hadoop credential providers hold, which
+   * `Configuration.iterator` does not list. A provider that cannot be listed is a reason to
+   * fall back: it could hold an encryption key.
+   */
+  private def credentialProviderAliases(hadoopConf: Configuration): Either[String, Seq[String]] =
+    if (!Option(hadoopConf.getTrimmed(CredentialProviderPath)).exists(_.nonEmpty)) {
+      Right(Nil)
+    } else {
+      try {
+        Right(CredentialProviderFactory.getProviders(hadoopConf).asScala.toSeq.flatMap { p =>
+          p.getAliases.asScala.toSeq
+        })
+      } catch {
+        case e: Exception =>
+          Left(
+            "Comet's native Iceberg storage could not list the Hadoop credential providers in " +
+              s"$CredentialProviderPath (${e.getClass.getName})")
+      }
+    }
 
   // A credential provider (a JCEKS keystore, for example) can hold any auth key, and
   // `Configuration.iterator` does not list what it holds, so it hands the decision to Hadoop.
