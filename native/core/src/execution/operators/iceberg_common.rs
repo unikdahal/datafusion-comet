@@ -83,6 +83,7 @@ pub(crate) fn storage_factory_for(
         "gs" => Ok((Arc::new(OpenDalStorageFactory::Gcs), true)),
         "oss" => Ok((Arc::new(OpenDalStorageFactory::Oss), true)),
         "hdfs" => Ok((Arc::new(OpenDalStorageFactory::HdfsNative), true)),
+        "abfs" | "abfss" => Ok((Arc::new(OpenDalStorageFactory::Azdls), true)),
         // s3, s3a, and any opted-in s3-compliant alias (e.g. blob) route to the S3 backend. Listed
         // last so the built-in backends above stay authoritative even if one of their schemes is
         // also named in `fs.comet.s3Compliant.schemes`. An alias additionally gets a wrapper that
@@ -360,11 +361,13 @@ fn cached_file_io(
 /// mode; the JVM read and write gates load these lists over JNI. `memory` is write-only: an OpenDAL
 /// memory backend is a fresh empty in-process store the write path assembles manifests in, so a
 /// read finds nothing. `oss` is read-only: no `oss.*` property is forwarded and no test covers it.
-/// `hdfs` is read-only: the write path has not been tested against it.
+/// `hdfs` is read-only: the write path has not been tested against it. `abfs` and `abfss` take
+/// their credentials from the `adls.*` properties the JVM gates derive (`IcebergAdlsProperties`).
+/// `wasb` and `wasbs` are not listed: nothing translates their Hadoop credentials.
 pub(crate) fn builtin_storage_schemes(access_mode: AccessMode) -> &'static [&'static str] {
     match access_mode {
-        AccessMode::Read => &["file", "gs", "hdfs", "oss", "s3", "s3a"],
-        AccessMode::Write => &["file", "memory", "gs", "s3", "s3a"],
+        AccessMode::Read => &["abfs", "abfss", "file", "gs", "hdfs", "oss", "s3", "s3a"],
+        AccessMode::Write => &["abfs", "abfss", "file", "memory", "gs", "s3", "s3a"],
     }
 }
 
@@ -1425,10 +1428,31 @@ mod tests {
     }
 
     #[test]
+    fn abfs_locations_open_through_the_azdls_storage() {
+        let properties = HashMap::from([
+            ("adls.account-name".to_string(), "acct".to_string()),
+            ("adls.sas-token.acct".to_string(), "sv=1&sig=x".to_string()),
+        ]);
+        for (scheme, host) in [
+            ("abfs", "acct.dfs.core.windows.net"),
+            ("abfss", "acct.dfs.core.windows.net"),
+            ("abfss", "ACCT.DFS.core.windows.net"),
+        ] {
+            let path = format!("{scheme}://data@{host}/db/t/metadata/v1.json");
+            for mode in [AccessMode::Read, AccessMode::Write] {
+                let (file_io, _) = build_file_io(&properties, &path, "test_cat", mode)
+                    .unwrap_or_else(|e| panic!("{scheme} {mode:?}: {e}"));
+                assert!(
+                    file_io.new_input(&path).is_ok(),
+                    "{scheme} {mode:?} cannot open {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unlisted_schemes_are_rejected_for_both_modes() {
-        let unlisted = [
-            "viewfs", "abfs", "abfss", "wasb", "wasbs", "gcs", "http", "https", "azure",
-        ];
+        let unlisted = ["viewfs", "wasb", "wasbs", "gcs", "http", "https", "azure"];
         for mode in [AccessMode::Read, AccessMode::Write] {
             for scheme in unlisted {
                 let err = factory_result(&format!("{scheme}://bucket/path"), mode).unwrap_err();

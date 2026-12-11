@@ -49,7 +49,7 @@ import org.apache.comet.{CometConf, DataTypeSupport, NativeBase}
 import org.apache.comet.CometConf._
 import org.apache.comet.CometSparkSessionExtensions.{isCometLoaded, withFallbackReason, withFallbackReasons}
 import org.apache.comet.iceberg.{CometIcebergNativeScanMetadata, IcebergReflection, IcebergStorageSchemes}
-import org.apache.comet.objectstore.NativeConfig
+import org.apache.comet.objectstore.{IcebergAdlsProperties, NativeConfig}
 import org.apache.comet.parquet.CometParquetUtils.{encryptionEnabled, isEncryptionConfigSupported, readFieldId}
 import org.apache.comet.serde.SupportLevel
 import org.apache.comet.serde.operator.{CometIcebergNativeScan, CometNativeScan}
@@ -694,6 +694,85 @@ case class CometScanRule(session: SparkSession)
           IcebergReflection.getMetadataLocation(table)
         }
 
+        // An ABFS table authenticates as its FileIO does for the data location: from the Hadoop
+        // configuration, catalog `hadoop.*` overrides included (HadoopFileIO), or from its own
+        // `adls.*` properties (ADLSFileIO), never a mix of the two. The native FileIO holds one
+        // set of credentials, for the one container and account the data and delete files use.
+        val tableFileIOProperties = tableOpt
+          .flatMap(IcebergReflection.getFileIOProperties)
+          .getOrElse(Map.empty[String, String])
+
+        // The native FileIO is built for the metadata location, or for the table location when
+        // the metadata file is not on storage (a REST catalog's local path), so an ABFS table
+        // location counts too.
+        val abfsMetadataLocation =
+          metadataLocationOpt
+            .filter(IcebergAdlsProperties.isAbfsLocation)
+            .orElse(
+              tableOpt
+                .flatMap(IcebergReflection.getTableLocation)
+                .filter(IcebergAdlsProperties.isAbfsLocation))
+        val invalidAbfsLocation = taskValidation.invalidAbfsLocation.orElse {
+          abfsMetadataLocation.flatMap { location =>
+            IcebergAdlsProperties
+              .abfsLocationProblem(location)
+              .map(problem =>
+                s"Comet's native Iceberg reader cannot open the ABFS metadata location: $problem")
+          }
+        }
+        invalidAbfsLocation match {
+          case Some(reason) =>
+            fallbackReasons += reason
+            return withFallbackReasons(scanExec, fallbackReasons.toSet)
+          case None =>
+        }
+        val abfsLocation =
+          taskValidation.abfsStores.values.headOption.orElse(abfsMetadataLocation)
+        val abfsInScan = abfsLocation.isDefined
+        val abfsHadoopConf: Option[Configuration] = abfsLocation match {
+          case None => None
+          case Some(location) =>
+            tableOpt
+              .toRight("could not read the Iceberg table")
+              .flatMap(IcebergReflection.abfsStorageHadoopConf(_, location)) match {
+              case Right(conf) => conf
+              case Left(reason) =>
+                fallbackReasons += "Comet's native Iceberg reader cannot authenticate to ABFS: " +
+                  reason
+                return withFallbackReasons(scanExec, fallbackReasons.toSet)
+            }
+        }
+        taskValidation.abfsHttpLocation
+          .orElse(abfsMetadataLocation)
+          .flatMap(IcebergAdlsProperties.abfsTransportProblem(_, abfsHadoopConf)) match {
+          case Some(problem) =>
+            fallbackReasons += s"Comet's native Iceberg reader cannot read the table: $problem"
+            return withFallbackReasons(scanExec, fallbackReasons.toSet)
+          case None =>
+        }
+        if (taskValidation.abfsStores.size > 1) {
+          val stores = taskValidation.abfsStores.keys.toSeq.sorted.mkString(", ")
+          fallbackReasons += "Iceberg scan reads data/delete files in more than one ABFS " +
+            s"container or account ($stores); Comet's native reader resolves the credentials " +
+            "of one per scan"
+          return withFallbackReasons(scanExec, fallbackReasons.toSet)
+        }
+        // Resolved for the metadata location when no file is read, so an empty scan is planned
+        // as one over the same table with files.
+        val adlsProperties: Map[String, String] = (abfsHadoopConf, abfsLocation) match {
+          case (Some(conf), Some(location)) =>
+            IcebergAdlsProperties
+              .abfsAuthority(location)
+              .flatMap(_.uri)
+              .flatMap(IcebergAdlsProperties.fromHadoop(conf, _)) match {
+              case Right(properties) => properties
+              case Left(reason) =>
+                fallbackReasons += reason
+                return withFallbackReasons(scanExec, fallbackReasons.toSet)
+            }
+          case _ => Map.empty
+        }
+
         val metadataOpt = metadataLocationOpt.flatMap { metadataLocation =>
           try {
             // For REST catalogs, the metadata file may not exist on disk since metadata
@@ -726,9 +805,12 @@ case class CometScanRule(session: SparkSession)
             val effectiveUri = new java.net.URI(effectiveLocation)
 
             // Only a scheme the native Iceberg reader can open is worth resolving credentials
-            // for: the ABFS resolver may run a KeyProvider, and the scan is rejected below anyway.
+            // for, and ABFS credentials are already in `adlsProperties`: resolving them again
+            // would run a KeyProvider a second time.
+            val isAbfsMetadata = IcebergAdlsProperties.isAbfsLocation(effectiveLocation)
             val hadoopS3Options =
-              if (CometScanRule.isIcebergReadableScheme(effectiveUri, s3CompliantSchemes)) {
+              if (CometScanRule.isIcebergReadableScheme(effectiveUri, s3CompliantSchemes) &&
+                !isAbfsMetadata) {
                 NativeConfig.extractObjectStoreOptions(hadoopConf, effectiveUri)
               } else {
                 Map.empty[String, String]
@@ -757,9 +839,7 @@ case class CometScanRule(session: SparkSession)
             // returned. The storage-prefix narrowing happens native-side just before
             // FileIOBuilder.with_prop, since iceberg-rust's FileIO is the only consumer that
             // requires the narrowed view.
-            val fileIOProperties = tableOpt
-              .flatMap(IcebergReflection.getFileIOProperties)
-              .getOrElse(Map.empty)
+            val fileIOProperties = tableFileIOProperties
 
             // Iceberg reads the alias opt-in from catalog_properties (IcebergScanCommon has no
             // object_store_options), and hadoopToIcebergS3Properties drops non-fs.s3a keys, so
@@ -775,7 +855,13 @@ case class CometScanRule(session: SparkSession)
                 s"hadoop.dfs.ha.namenodes.${key.stripPrefix("hdfs.name-node.")}")
             }
             val catalogProperties =
-              hadoopDerivedProperties ++ derivedHdfsProperties ++ fileIOProperties ++
+              hadoopDerivedProperties ++ adlsProperties ++ derivedHdfsProperties ++
+                (if (abfsInScan) {
+                   IcebergAdlsProperties
+                     .fileIOPropertiesFor(fileIOProperties, abfsHadoopConf.isDefined)
+                 } else {
+                   fileIOProperties
+                 }) ++
                 hadoopS3Options
                   .get(COMET_S3_COMPLIANT_SCHEMES_KEY)
                   .map(COMET_S3_COMPLIANT_SCHEMES_KEY -> _)
@@ -854,6 +940,16 @@ case class CometScanRule(session: SparkSession)
           case None =>
             fallbackReasons += "Could not check FileIO compatibility"
             false
+        }
+
+        val adlsFileIOSupported = !abfsInScan || abfsHadoopConf.isDefined || {
+          val unsupported =
+            IcebergAdlsProperties.unsupportedFileIOProperties(tableFileIOProperties)
+          unsupported.isEmpty || {
+            fallbackReasons += "Comet's native Iceberg reader cannot apply the ADLS FileIO " +
+              s"properties ${unsupported.mkString(", ")}"
+            false
+          }
         }
 
         // Check Iceberg table format version
@@ -1345,7 +1441,7 @@ case class CometScanRule(session: SparkSession)
           unifiedPartitionTypeSupported &&
           transformFunctionsSupported && deleteFileTypesSupported && dppSubqueriesSupported &&
           nestedFieldsSupported && taskSchemaNamesSupported && hdfsSupported &&
-          nestedNameMappingSupported) {
+          nestedNameMappingSupported && adlsFileIOSupported) {
           CometBatchScanExec(
             scanExec.clone().asInstanceOf[BatchScanExec],
             runtimeFilters = scanExec.runtimeFilters,
@@ -1786,6 +1882,11 @@ object CometScanRule extends Logging {
     // CometScanRule.
     val hdfsAuthorities = mutable.Set[String]()
     val hdfsDirectories = mutable.Set[String]()
+    // ABFS stores (`scheme://container@host`) of the data/delete files, each with one of its
+    // locations, for the single-store check and the credential resolution in CometScanRule.
+    val abfsStores = mutable.LinkedHashMap[String, String]()
+    var invalidAbfsLocation: Option[String] = None
+    var abfsHttpLocation: Option[String] = None
     // First data/delete location with a readable scheme but no URL host (see
     // hasOpenableAuthority); non-empty => decline. One example suffices for the message.
     var hostlessLocation: Option[String] = None
@@ -1794,6 +1895,28 @@ object CometScanRule extends Logging {
     // is narrower than the Parquet native gate. Runs per data and delete file, so the scheme and
     // the bucket are each derived once and threaded down.
     def inspectLocation(rawPath: String): Unit = {
+      // ABFS locations are read as iceberg-rust reads them, from the string: one java.net.URI
+      // rejects, such as one with a space, would otherwise go unchecked.
+      if (IcebergAdlsProperties.isAbfsLocation(rawPath)) {
+        val scheme = rawPath.takeWhile(_ != ':')
+        if (!isAdmittedIcebergScheme(scheme, s3CompliantSchemes)) {
+          unsupportedSchemes += scheme
+        } else {
+          fileSchemes += scheme
+          IcebergAdlsProperties.abfsAuthority(rawPath) match {
+            case Left(problem) =>
+              if (invalidAbfsLocation.isEmpty) {
+                invalidAbfsLocation = Some(
+                  "Comet's native Iceberg reader cannot open the ABFS location " +
+                    s"'${IcebergAdlsProperties.displayAbfsAuthority(rawPath)}': $problem")
+              }
+            case Right(authority) =>
+              if (!abfsStores.contains(authority.store)) abfsStores(authority.store) = rawPath
+              if (scheme == "abfs" && abfsHttpLocation.isEmpty) abfsHttpLocation = Some(rawPath)
+          }
+        }
+        return
+      }
       val uri =
         try new URI(rawPath)
         catch { case _: java.net.URISyntaxException => return }
@@ -1892,7 +2015,10 @@ object CometScanRule extends Logging {
       hdfsAuthorities.toSet,
       hdfsDirectories.toSet,
       hostlessLocation,
-      requiredFieldIds)
+      requiredFieldIds,
+      abfsStores.toMap,
+      invalidAbfsLocation,
+      abfsHttpLocation)
   }
 
   /**
@@ -1903,6 +2029,7 @@ object CometScanRule extends Logging {
   private[rules] def storageFamily(scheme: String): String = scheme match {
     case null | "file" => "file"
     case "s3" | "s3a" => "s3"
+    case "abfs" | "abfss" => "abfs"
     case other => other
   }
 }
@@ -1920,4 +2047,7 @@ case class IcebergTaskValidationResult(
     hdfsAuthorities: Set[String],
     hdfsDirectories: Set[String],
     hostlessLocation: Option[String],
-    requiredFieldIds: Set[Int])
+    requiredFieldIds: Set[Int],
+    abfsStores: Map[String, String] = Map.empty,
+    invalidAbfsLocation: Option[String] = None,
+    abfsHttpLocation: Option[String] = None)
