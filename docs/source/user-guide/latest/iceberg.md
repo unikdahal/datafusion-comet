@@ -174,6 +174,64 @@ For a custom S3-compatible endpoint, configure the catalog with the endpoint, pa
 
 These `s3.*` storage properties are not specific to the Hive catalog shown here. When `s3.access-key-id` / `s3.secret-access-key` are omitted, credentials come from the standard AWS chain (environment variables, instance profiles, and so on). The region is not auto-detected: when neither the catalog (`client.region` or `s3.region`) nor the executor environment (`AWS_REGION` or `AWS_DEFAULT_REGION`) supplies one, Comet uses `us-east-1`, so set it for AWS buckets in any other region. If your REST catalog vends temporary credentials, the native reader does not consume them automatically, and wiring that requires the credential provider bridge. See Iceberg's [S3 FileIO](https://iceberg.apache.org/docs/latest/aws/#s3-fileio) docs for the full property list, and [S3 Credential Providers](s3-credential-providers.md) for vended or per-request credentials.
 
+### Object store configuration (Azure)
+
+The native reader and writer reach Azure Data Lake Storage Gen2 through iceberg-rust's Azure
+storage, for locations of the form `abfs[s]://<container>@<account>.dfs.<suffix>/...`. They
+authenticate as the table's `FileIO` does for its data location, from one source only:
+
+- A `FileIO` with a Hadoop configuration (`HadoopFileIO`, or a `ResolvingFileIO` that resolves to
+  it) uses the Hadoop ABFS configuration, including the catalog's
+  `spark.sql.catalog.<catalog>.hadoop.*` settings and credentials held in a Hadoop credential
+  provider such as a JCEKS keystore. The Spark driver asks hadoop-azure, which must be on its
+  classpath, which authentication applies to the container and account of the table's data and
+  delete files, and passes the result as `adls.*` properties. The
+  `FileIO`'s own `adls.*` properties are ignored, as `HadoopFileIO` ignores them.
+- Any other `FileIO`, such as `ADLSFileIO`, uses its own `adls.*` properties, as the catalog
+  provides them: `adls.sas-token.<account host>` (the form REST catalogs such as Apache Polaris
+  vend at table load), `adls.sas-token`, `adls.account-name` and `adls.account-key`, and
+  iceberg-java's `adls.shared-key.account.name` and `adls.shared-key.account.key`. A SAS token for
+  the account replaces the other credentials, as in iceberg-java. The Hadoop configuration is
+  ignored.
+
+| Hadoop mechanism                                    | Native reader and writer                                                                                                                          |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SharedKey`                                         | Supported                                                                                                                                         |
+| `SAS` with the fixed token                          | Supported                                                                                                                                         |
+| `OAuth` with `ClientCredsTokenProvider`             | Supported. The endpoint must be `https`; the tenant and authority host come from its path                                                         |
+| `OAuth` with `MsiTokenProvider`                     | Supported at the default IMDS endpoint (`http://169.254.169.254/metadata/identity/oauth2/token`) and without `fs.azure.account.oauth2.msi.tenant` |
+| `OAuth` with `WorkloadIdentityTokenProvider`        | Falls back to Spark: the OpenDAL release iceberg-rust uses does not read the federated token file                                                 |
+| Any other provider class, auth type or SAS provider | Falls back to Spark                                                                                                                               |
+
+When the source in use holds no credentials, the storage tries a managed identity at the default
+IMDS endpoint. Unlike the Parquet scan, it does not read the `AZURE_*` environment variables.
+
+These also fall back to Spark:
+
+- A scan whose data and delete files span more than one ABFS container or account. `abfs` and
+  `abfss` locations of the same container count as one.
+- An `abfs://` location, unless the table's `FileIO` is Hadoop-configured with
+  `fs.azure.always.use.https=false`. iceberg-rust reaches `abfs://` over plain HTTP, while
+  hadoop-azure uses HTTPS by default and `ADLSFileIO` always does. Use `abfss://`.
+- A data, delete or metadata location without a container, whose host is not
+  `<account>.dfs.<suffix>`, or that names a port other than the scheme's default.
+- A table whose `FileIO` for the location is neither `HadoopFileIO` nor `ADLSFileIO`, once a
+  `ResolvingFileIO` is resolved and an `EncryptingFileIO` is looked through, such as one behind
+  another wrapper.
+- With a Hadoop-configured `FileIO`, an explicitly set `fs.azure.encryption.*` key, such as a
+  customer-provided key, for any account, including one held in a Hadoop credential provider: the
+  native storage would read and write without it. A credential provider whose entries cannot be
+  listed falls back too.
+- A credential that is blank, such as an empty client secret, from either source.
+- With any other `FileIO`, the properties `adls.connection-string.<account>` (iceberg-java's
+  endpoint override), `adls.token` and `adls.token-credential-provider`, which iceberg-rust does not
+  read.
+- `wasb` and `wasbs` locations.
+
+Other `fs.azure.*` settings, such as retries and buffer sizes, do not apply. REST-vended SAS tokens
+are read when the table is loaded and are not refreshed, so a scan or write that outlives the token
+fails.
+
 ### Current limitations
 
 The following scenarios will fall back to the JVM Iceberg reader:

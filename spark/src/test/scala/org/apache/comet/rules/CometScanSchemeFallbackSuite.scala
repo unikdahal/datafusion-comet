@@ -27,11 +27,12 @@ import java.util.UUID
 import org.apache.commons.io.FileUtils
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{CometTestBase, SaveMode}
-import org.apache.spark.sql.comet.CometScanExec
+import org.apache.spark.sql.comet.{CometIcebergNativeScanExec, CometIcebergWriteExec, CometScanExec}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
+import org.apache.spark.sql.internal.SQLConf
 
-import org.apache.comet.CometConf
-import org.apache.comet.hadoop.fs.{FakeHDFSFileSystem, FakeHdfsSchemeFileSystem}
+import org.apache.comet.{CometConf, CometIcebergTestBase, ExtendedExplainInfo}
+import org.apache.comet.hadoop.fs.{FakeAbfsFileSystem, FakeHDFSFileSystem, FakeHdfsSchemeFileSystem}
 
 /**
  * Comet's native readers go through object_store, which understands a fixed set of URL schemes. A
@@ -43,7 +44,7 @@ import org.apache.comet.hadoop.fs.{FakeHDFSFileSystem, FakeHdfsSchemeFileSystem}
  * native probe is cached per probe URL so an authorityless URL can't poison the authority-bearing
  * form of the same scheme.
  */
-class CometScanSchemeFallbackSuite extends CometTestBase {
+class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBase {
 
   private var fakeRootDir: File = _
 
@@ -54,6 +55,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase {
     // cluster. `hdfs` is natively readable by default, so this scan must be CLAIMED, not declined.
     conf.set("spark.hadoop.fs.hdfs.impl", "org.apache.comet.hadoop.fs.FakeHdfsSchemeFileSystem")
     conf.set("spark.hadoop.fs.defaultFS", FakeHDFSFileSystem.PREFIX)
+    // Back `abfss` with a local FS so an Iceberg table can live under an `abfss://` warehouse.
+    conf.set("spark.hadoop.fs.abfss.impl", classOf[FakeAbfsFileSystem].getName)
     // Intentionally NOT setting CometConf.COMET_LIBHDFS_SCHEMES -- `fake` is not natively readable,
     // and `hdfs` must still be claimed by default (mirrors the native `is_hdfs_scheme` default).
     conf
@@ -122,14 +125,16 @@ class CometScanSchemeFallbackSuite extends CometTestBase {
 
   test("iceberg gate: builtin allowlist admitted, unbuildable schemes rejected") {
     // The Iceberg gate is an explicit allowlist mirroring `storage_factory_for`'s arms (keep in
-    // lockstep). Narrower than the Parquet gate: object_store recognizes http/abfs/wasb but
+    // lockstep). Narrower than the Parquet gate: object_store recognizes http/wasb but
     // iceberg-rust can't build them, so reject up-front rather than fail during native setup.
     Seq(
       "file:///tmp/key.parquet",
       "s3://bucket/key.parquet",
       "s3a://bucket/key.parquet",
       "gs://bucket/key.parquet",
-      "oss://bucket/key.parquet").foreach { u =>
+      "oss://bucket/key.parquet",
+      "abfs://container@acct.dfs.core.windows.net/key.parquet",
+      "abfss://container@acct.dfs.core.windows.net/key.parquet").foreach { u =>
       assert(
         CometScanRule.isIcebergReadableScheme(new URI(u), Set.empty),
         s"$u must be iceberg-readable; icebergReadableSchemes has regressed")
@@ -137,8 +142,6 @@ class CometScanSchemeFallbackSuite extends CometTestBase {
     Seq(
       "http://bucket.example.com/key.parquet",
       "https://bucket.example.com/key.parquet",
-      "abfs://container@acct/key.parquet",
-      "abfss://container@acct/key.parquet",
       "wasb://container@acct/key.parquet",
       "wasbs://container@acct/key.parquet").foreach { u =>
       assert(
@@ -245,4 +248,73 @@ class CometScanSchemeFallbackSuite extends CometTestBase {
       assert(sparkScans.isEmpty, s"expected no leftover Spark FileSourceScanExec:\n$transformed")
     }
   }
+  test("iceberg on abfss: claimed through HadoopFileIO, declined with an ABFS encryption key") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { dir =>
+      val warehouse = s"abfss://data@acct.dfs.core.windows.net${dir.getAbsolutePath}/warehouse"
+      val icebergConfs = Seq(
+        "spark.sql.catalog.abfs_catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.abfs_catalog.type" -> "hadoop",
+        "spark.sql.catalog.abfs_catalog.warehouse" -> warehouse,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true")
+      withSQLConf(icebergConfs: _*) {
+        spark.sql("CREATE TABLE abfs_catalog.db.t (id INT, name STRING) USING iceberg")
+        try {
+          withSQLConf(CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false") {
+            spark.sql("INSERT INTO abfs_catalog.db.t VALUES (1, 'Alice'), (2, 'Bob')")
+          }
+          // Planned only: executing would reach Azure. No ABFS authentication is configured, so
+          // the scan is claimed and native would try a managed identity.
+          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+            val plan = spark.sql("SELECT * FROM abfs_catalog.db.t").queryExecution.executedPlan
+            assert(
+              plan.collect { case s: CometIcebergNativeScanExec => s }.nonEmpty,
+              s"an abfss table read through HadoopFileIO must be claimed:\n$plan")
+          }
+        } finally {
+          spark.sql("DROP TABLE abfs_catalog.db.t")
+        }
+      }
+
+      // A customer-provided key the native storage cannot apply declines the scan and the write.
+      val encryptionKey = "fs.azure.encryption.encoded.client-provided-key"
+      withSQLConf(
+        icebergConfs.map {
+          case ("spark.sql.catalog.abfs_catalog", v) => "spark.sql.catalog.abfs_cpk" -> v
+          case (k, v) if k.startsWith("spark.sql.catalog.abfs_catalog.") =>
+            k.replace("abfs_catalog", "abfs_cpk") -> v
+          case other => other
+        } ++ Seq(
+          encryptionKey -> "c2VjcmV0LWtleS0xMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
+          CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+          CometConf.COMET_ICEBERG_WRITE_SPLIT_OPERATOR_ENABLED.key -> "true",
+          CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true"): _*) {
+        spark.sql("CREATE TABLE abfs_cpk.db.t (id INT, name STRING) USING iceberg")
+        try {
+          val insertPlans = capturePlans(spark) {
+            spark.sql("INSERT INTO abfs_cpk.db.t VALUES (1, 'Alice'), (2, 'Bob')")
+          }
+          assert(
+            insertPlans
+              .flatMap(_.collectWithSubqueries { case w: CometIcebergWriteExec => w })
+              .isEmpty,
+            s"the write must fall back:\n${insertPlans.mkString("\n--\n")}")
+          val writeReasons = insertPlans.flatMap(new ExtendedExplainInfo().getFallbackReasons)
+          assert(
+            writeReasons.exists(_.contains(encryptionKey)),
+            s"the write must be declined for the encryption key, got: $writeReasons")
+
+          val (_, cometPlan) = checkSparkAnswerAndFallbackReason(
+            "SELECT * FROM abfs_cpk.db.t ORDER BY id",
+            encryptionKey)
+          assert(cometPlan.collect { case s: CometIcebergNativeScanExec => s }.isEmpty)
+        } finally {
+          spark.sql("DROP TABLE abfs_cpk.db.t")
+        }
+      }
+    }
+  }
+
 }

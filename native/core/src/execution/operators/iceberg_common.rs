@@ -60,6 +60,8 @@ pub(crate) fn storage_factory_for(
         "file" => Ok(Arc::new(OpenDalStorageFactory::Fs)),
         "memory" => Ok(Arc::new(OpenDalStorageFactory::Memory)),
         "gs" => Ok(Arc::new(OpenDalStorageFactory::Gcs)),
+        // Credentials come from the `adls.*` properties the JVM derives (`IcebergAdlsProperties`).
+        "abfs" | "abfss" => Ok(Arc::new(OpenDalStorageFactory::Azdls)),
         // Reads keep the OSS backend they have always had (CometScanRule admits `oss` scan
         // locations through HadoopFileIO). Writes fail closed: Comet does not forward `oss.*`
         // properties into the FileIO and no test covers the write path, so OSS-specific
@@ -293,6 +295,46 @@ mod tests {
             // No credential provider configured: the default chain applies in both modes.
             assert!(factory_result("s3://bucket/db/table", mode).is_ok());
             assert!(factory_result("gs://bucket/db/table", mode).is_ok());
+            assert!(factory_result("abfs://data@acct.dfs.core.windows.net/t", mode).is_ok());
+            assert!(factory_result("abfss://data@acct.dfs.core.windows.net/t", mode).is_ok());
+        }
+    }
+
+    #[test]
+    fn abfs_locations_open_through_the_azdls_storage() {
+        let properties = HashMap::from([
+            ("adls.account-name".to_string(), "acct".to_string()),
+            ("adls.sas-token.acct".to_string(), "sv=1&sig=x".to_string()),
+        ]);
+        for (scheme, host) in [
+            ("abfs", "acct.dfs.core.windows.net"),
+            ("abfss", "acct.dfs.core.windows.net"),
+            ("abfss", "ACCT.DFS.core.windows.net"),
+        ] {
+            let path = format!("{scheme}://data@{host}/db/t/metadata/v1.json");
+            for mode in [AccessMode::Read, AccessMode::Write] {
+                let file_io = load_file_io(&properties, &path, "test_cat", mode)
+                    .unwrap_or_else(|e| panic!("{scheme} {mode:?}: {e}"));
+                assert!(
+                    file_io.new_input(&path).is_ok(),
+                    "{scheme} {mode:?} cannot open {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wasb_scheme_is_rejected() {
+        for scheme in ["wasb", "wasbs"] {
+            let err = factory_result(
+                &format!("{scheme}://data@acct.blob.core.windows.net/t"),
+                AccessMode::Read,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Unsupported storage scheme"),
+                "{scheme}: {err}"
+            );
         }
     }
 

@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 import scala.util.control.NonFatal
 
+import org.apache.hadoop.conf.Configuration
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 
@@ -60,6 +61,8 @@ object IcebergReflection extends Logging {
     val DEFAULT_LOCATION_PROVIDER =
       "org.apache.iceberg.LocationProviders$DefaultLocationProvider"
     val RESOLVING_FILE_IO = "org.apache.iceberg.io.ResolvingFileIO"
+    val HADOOP_FILE_IO = "org.apache.iceberg.hadoop.HadoopFileIO"
+    val ADLS_FILE_IO = "org.apache.iceberg.azure.adlsv2.ADLSFileIO"
     val GCS_FILE_IO = "org.apache.iceberg.gcp.gcs.GCSFileIO"
     val PARTITIONING = "org.apache.iceberg.Partitioning"
     val SPARK_WRITE = "org.apache.iceberg.spark.source.SparkWrite"
@@ -623,6 +626,93 @@ object IcebergReflection extends Logging {
       }
     }
   }
+
+  /** The table's base location, `Table.location()`. */
+  def getTableLocation(table: Any): Option[String] =
+    try {
+      findMethodInHierarchy(table.getClass, "location").flatMap { m =>
+        Option(m.invoke(table)).map(_.toString)
+      }
+    } catch {
+      case e: Exception =>
+        logError(s"Iceberg reflection failure: could not read the table location: $e")
+        None
+    }
+
+  /**
+   * The Hadoop configuration the FileIO that opens `location` authenticates with, for an ABFS
+   * table: `Right(Some)` for a `HadoopFileIO`, `Right(None)` for an `ADLSFileIO`, which reads its
+   * own properties. A `ResolvingFileIO` is resolved for `location` and an `EncryptingFileIO` is
+   * looked through to the FileIO it wraps. Any other FileIO, such as a wrapper that hides its
+   * delegate, is a `Left` reason, so callers fall back rather than guess the credentials.
+   */
+  def abfsStorageHadoopConf(table: Any, location: String): Either[String, Option[Configuration]] =
+    getFileIO(table)
+      .toRight("could not read the table's FileIO")
+      .flatMap(abfsStorageHadoopConfOf(_, location))
+
+  private def abfsStorageHadoopConfOf(
+      fileIO: Any,
+      location: String): Either[String, Option[Configuration]] = {
+    val cls = fileIO.getClass
+    if (classNameInHierarchy(cls, Set(ClassNames.RESOLVING_FILE_IO))) {
+      resolveFileIODelegate(fileIO, location)
+        .toRight(s"could not resolve the FileIO for $location")
+        .flatMap(abfsStorageHadoopConfOf(_, location))
+    } else if (cls.getName.startsWith(ENCRYPTING_FILE_IO_PREFIX)) {
+      encryptingFileIODelegate(fileIO)
+        .toRight(s"could not read the FileIO that ${cls.getName} wraps")
+        .flatMap(abfsStorageHadoopConfOf(_, location))
+    } else if (classNameInHierarchy(cls, Set(ClassNames.HADOOP_FILE_IO))) {
+      val conf =
+        try {
+          findMethodInHierarchy(cls, "getConf").flatMap { confMethod =>
+            Option(confMethod.invoke(fileIO)).collect { case c: Configuration => c }
+          }
+        } catch {
+          case e: Exception =>
+            logError(s"Iceberg reflection failure: could not read ${cls.getName}.getConf: $e")
+            None
+        }
+      conf
+        .map(Some(_))
+        .toRight(s"could not read the Hadoop configuration of ${cls.getName} for $location")
+    } else if (classNameInHierarchy(cls, Set(ClassNames.ADLS_FILE_IO))) {
+      Right(None)
+    } else {
+      Left(
+        s"cannot tell which credentials ${cls.getName} uses for $location; Comet's native " +
+          "Iceberg storage supports ABFS through HadoopFileIO or ADLSFileIO")
+    }
+  }
+
+  // EncryptingFileIO keeps the FileIO it wraps in a private `io` field and has no accessor.
+  private def encryptingFileIODelegate(fileIO: Any): Option[Any] =
+    try {
+      var cls: Class[_] = fileIO.getClass
+      while (cls != null && cls.getName != ENCRYPTING_FILE_IO_PREFIX) cls = cls.getSuperclass
+      Option(cls).flatMap { base =>
+        val field = base.getDeclaredField("io")
+        field.setAccessible(true)
+        Option(field.get(fileIO))
+      }
+    } catch {
+      case e: Exception =>
+        logError(s"Iceberg reflection failure: could not read EncryptingFileIO.io: $e")
+        None
+    }
+
+  // The FileIO a ResolvingFileIO delegates `location` to.
+  private def resolveFileIODelegate(fileIO: Any, location: String): Option[Any] =
+    try {
+      findMethodInHierarchy(fileIO.getClass, "io", classOf[String]).flatMap { ioMethod =>
+        Option(ioMethod.invoke(fileIO, location))
+      }
+    } catch {
+      case e: Exception =>
+        logError(s"Iceberg reflection failure: could not resolve the FileIO for $location: $e")
+        None
+    }
 
   /**
    * Gets the schema from an Iceberg table.
