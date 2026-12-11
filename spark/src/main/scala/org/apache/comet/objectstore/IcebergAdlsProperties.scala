@@ -105,8 +105,8 @@ private[comet] object IcebergAdlsProperties {
   /**
    * The container and host of `location`, or why iceberg-rust cannot open it: its Azure storage
    * takes the container from the user info, requires a `<account>.dfs.<endpoint suffix>` host,
-   * and connects to the scheme's default port whatever the location names. String-based, like
-   * the native parser, because an Iceberg location may carry characters `java.net.URI` rejects.
+   * and connects to the scheme's default port whatever the location names. String-based, like the
+   * native parser, because an Iceberg location may carry characters `java.net.URI` rejects.
    */
   def abfsAuthority(location: String): Either[String, AbfsAuthority] = {
     val colon = location.indexOf(':')
@@ -136,12 +136,15 @@ private[comet] object IcebergAdlsProperties {
     }
   }
 
-  def abfsLocationProblem(location: String): Option[String] = abfsAuthority(location).swap.toOption
+  def abfsLocationProblem(location: String): Option[String] = abfsAuthority(
+    location).swap.toOption
 
   /** `location`'s scheme and authority without a password, for messages. */
   def displayAbfsAuthority(location: String): String = {
     val colon = location.indexOf(':')
-    val authority = location.substring(colon + 1).stripPrefix("//")
+    val authority = location
+      .substring(colon + 1)
+      .stripPrefix("//")
       .takeWhile(c => c != '/' && c != '?' && c != '#')
     val at = authority.lastIndexOf('@')
     val container = if (at < 0) "" else authority.take(at).takeWhile(_ != ':') + "@"
@@ -155,9 +158,7 @@ private[comet] object IcebergAdlsProperties {
    * plain text would fail on an account that requires secure transfer, the default, and expose
    * its credentials on one that does not. `abfss://` is HTTPS on both sides.
    */
-  def abfsTransportProblem(
-      location: String,
-      hadoopConf: Option[Configuration]): Option[String] =
+  def abfsTransportProblem(location: String, hadoopConf: Option[Configuration]): Option[String] =
     if (!location.startsWith("abfs:")) {
       None
     } else if (hadoopConf.exists(!_.getBoolean(AlwaysUseHttps, true))) {
@@ -199,18 +200,23 @@ private[comet] object IcebergAdlsProperties {
   }
 
   /** The `adls.*` properties for `uri` under `outcome`, or why native cannot use it. */
-  private[comet] def translate(uri: URI, outcome: Outcome): Either[String, Map[String, String]] = {
+  private[comet] def translate(
+      uri: URI,
+      outcome: Outcome): Either[String, Map[String, String]] = {
     val location = NativeConfig.displayAuthority(uri)
     def unsupported(what: String): Left[String, Nothing] =
       Left(s"Comet's native Iceberg storage does not support $what for $location")
     // A blank value would leave the native storage to fall through to a managed identity.
-    def required(
-        key: String,
-        normalize: String => String = _.trim): Either[String, String] = outcome match {
-      case Resolved(_, _, values) =>
-        values.get(key).map(normalize).filter(_.nonEmpty).toRight(s"$key is empty for $location")
-      case _ => Left(s"$key is not resolved for $location")
-    }
+    def required(key: String, normalize: String => String = _.trim): Either[String, String] =
+      outcome match {
+        case Resolved(_, _, values) =>
+          values
+            .get(key)
+            .map(normalize)
+            .filter(_.nonEmpty)
+            .toRight(s"$key is empty for $location")
+        case _ => Left(s"$key is not resolved for $location")
+      }
 
     outcome match {
       case Unconfigured => Right(Map.empty)
@@ -280,10 +286,14 @@ private[comet] object IcebergAdlsProperties {
    * the credential keys whose value is blank, sorted. Names only: the values can be credentials.
    */
   def unsupportedFileIOProperties(fileIOProperties: Map[String, String]): Seq[String] =
-    fileIOProperties.filter { case (key, value) =>
-      UnsupportedFileIOKeyPrefixes.exists(p => key == p || key.startsWith(p + ".")) ||
-      (isCredentialKey(key) && value.trim.stripPrefix("?").trim.isEmpty)
-    }.keys.toSeq.sorted
+    fileIOProperties
+      .filter { case (key, value) =>
+        UnsupportedFileIOKeyPrefixes.exists(p => key == p || key.startsWith(p + ".")) ||
+        (isCredentialKey(key) && value.trim.stripPrefix("?").trim.isEmpty)
+      }
+      .keys
+      .toSeq
+      .sorted
 
   // A blank credential would leave the native storage to fall through to a managed identity.
   private def isCredentialKey(key: String): Boolean =
@@ -305,9 +315,11 @@ private[comet] object IcebergAdlsProperties {
       fileIOProperties.filter { case (key, _) => !key.startsWith("adls.") }
     } else {
       val translated =
-        Seq(JavaSharedKeyAccountName -> AccountName, JavaSharedKeyAccountKey -> AccountKey)
-          .flatMap { case (javaKey, rustKey) => fileIOProperties.get(javaKey).map(rustKey -> _) }
-          .toMap
+        Seq(
+          JavaSharedKeyAccountName -> AccountName,
+          JavaSharedKeyAccountKey -> AccountKey).flatMap { case (javaKey, rustKey) =>
+          fileIOProperties.get(javaKey).map(rustKey -> _)
+        }.toMap
       val merged = translated ++ fileIOProperties
       merged ++ merged.get(AccountName).map(AccountName -> _.toLowerCase(Locale.ROOT))
     }
@@ -343,8 +355,8 @@ private[comet] object IcebergAdlsProperties {
 
   /**
    * The aliases (names, never values) the Hadoop credential providers hold, which
-   * `Configuration.iterator` does not list. A provider that cannot be listed is a reason to
-   * fall back: it could hold an encryption key.
+   * `Configuration.iterator` does not list. A provider that cannot be listed is a reason to fall
+   * back: it could hold an encryption key.
    */
   private def credentialProviderAliases(hadoopConf: Configuration): Either[String, Seq[String]] =
     if (!Option(hadoopConf.getTrimmed(CredentialProviderPath)).exists(_.nonEmpty)) {
@@ -376,7 +388,9 @@ private[comet] object IcebergAdlsProperties {
   // core-default.xml one counts as unset: a FileIO's Configuration is rebuilt entry by entry, so
   // its defaults lose their source.
   private def explicitKeys(hadoopConf: Configuration, matches: String => Boolean): Seq[String] =
-    hadoopConf.iterator().asScala
+    hadoopConf
+      .iterator()
+      .asScala
       .map(_.getKey)
       .filter(matches)
       .filter { key =>

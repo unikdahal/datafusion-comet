@@ -708,8 +708,10 @@ case class CometScanRule(session: SparkSession)
         val abfsMetadataLocation =
           metadataLocationOpt
             .filter(IcebergAdlsProperties.isAbfsLocation)
-            .orElse(tableOpt.flatMap(IcebergReflection.getTableLocation)
-              .filter(IcebergAdlsProperties.isAbfsLocation))
+            .orElse(
+              tableOpt
+                .flatMap(IcebergReflection.getTableLocation)
+                .filter(IcebergAdlsProperties.isAbfsLocation))
         val invalidAbfsLocation = taskValidation.invalidAbfsLocation.orElse {
           abfsMetadataLocation.flatMap { location =>
             IcebergAdlsProperties
@@ -941,7 +943,8 @@ case class CometScanRule(session: SparkSession)
         }
 
         val adlsFileIOSupported = !abfsInScan || abfsHadoopConf.isDefined || {
-          val unsupported = IcebergAdlsProperties.unsupportedFileIOProperties(tableFileIOProperties)
+          val unsupported =
+            IcebergAdlsProperties.unsupportedFileIOProperties(tableFileIOProperties)
           unsupported.isEmpty || {
             fallbackReasons += "Comet's native Iceberg reader cannot apply the ADLS FileIO " +
               s"properties ${unsupported.mkString(", ")}"

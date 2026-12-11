@@ -66,20 +66,31 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
         Some(Providers.MSI),
         Map(Keys.MSI_ENDPOINT -> imds, Keys.CLIENT_ID -> "uami"))) shouldBe
       Right(Map(AccountName -> "myacct", ClientId -> "uami"))
-    translate(uri, Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> imds))) shouldBe
+    translate(
+      uri,
+      Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> imds))) shouldBe
       Right(Map(AccountName -> "myacct"))
     translate(
       uri,
-      Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> imds, Keys.CLIENT_ID -> " "))
-    ) shouldBe Right(Map(AccountName -> "myacct"))
+      Resolved(
+        "OAuth",
+        Some(Providers.MSI),
+        Map(Keys.MSI_ENDPOINT -> imds, Keys.CLIENT_ID -> " "))) shouldBe Right(
+      Map(AccountName -> "myacct"))
     translate(
       uri,
-      Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> imds, Keys.MSI_TENANT -> "t"))
-    ).swap.getOrElse(fail("tenant admitted")) should include(Keys.MSI_TENANT)
+      Resolved(
+        "OAuth",
+        Some(Providers.MSI),
+        Map(Keys.MSI_ENDPOINT -> imds, Keys.MSI_TENANT -> "t"))).swap
+      .getOrElse(fail("tenant admitted")) should include(Keys.MSI_TENANT)
 
     val custom = translate(
       uri,
-      Resolved("OAuth", Some(Providers.MSI), Map(Keys.MSI_ENDPOINT -> "http://localhost:50342/x")))
+      Resolved(
+        "OAuth",
+        Some(Providers.MSI),
+        Map(Keys.MSI_ENDPOINT -> "http://localhost:50342/x")))
     custom.swap.toOption.get should include("managed identity endpoint")
   }
 
@@ -93,7 +104,9 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       Resolved(
         "OAuth",
         Some(Providers.CLIENT_CREDS),
-        Map(Keys.CLIENT_ENDPOINT -> "http://login/t/oauth2/token", Keys.CLIENT_SECRET -> secret)) ->
+        Map(
+          Keys.CLIENT_ENDPOINT -> "http://login/t/oauth2/token",
+          Keys.CLIENT_SECRET -> secret)) ->
         Keys.CLIENT_ENDPOINT,
       Declined("SAS", Some("com.example.SasProvider")) -> "com.example.SasProvider",
       Failed("java.lang.IllegalArgumentException", "Invalid account key.") ->
@@ -182,8 +195,7 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       provider.createCredentialEntry(alias, "c2VjcmV0LWtleQ==".toCharArray)
       provider.flush()
 
-      val reason = fromHadoop(conf, new URI("abfss://data@myacct.dfs.core.windows.net/f"))
-        .swap
+      val reason = fromHadoop(conf, new URI("abfss://data@myacct.dfs.core.windows.net/f")).swap
         .getOrElse(fail("an encryption key in a keystore was admitted"))
       reason should include(alias)
       reason should not include "c2VjcmV0LWtleQ=="

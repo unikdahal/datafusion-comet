@@ -482,9 +482,8 @@ class IcebergReflectionSuite extends AnyFunSuite {
     val direct = IcebergReflection.abfsStorageHadoopConf(new IoTable(hadoopIO), location)
     assert(direct.exists(_.isDefined), s"HadoopFileIO: $direct")
 
-    val encrypting = org.apache.iceberg.encryption.EncryptingFileIO.combine(
-      hadoopIO,
-      org.apache.iceberg.encryption.PlaintextEncryptionManager.instance())
+    val encrypting = org.apache.iceberg.encryption.EncryptingFileIO
+      .combine(hadoopIO, org.apache.iceberg.encryption.PlaintextEncryptionManager.instance())
     val wrapped = IcebergReflection.abfsStorageHadoopConf(new IoTable(encrypting), location)
     assert(wrapped.exists(_.isDefined), s"EncryptingFileIO(HadoopFileIO): $wrapped")
 

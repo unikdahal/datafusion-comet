@@ -360,7 +360,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
             spark.sql("INSERT INTO abfs_cpk.db.t VALUES (1, 'Alice'), (2, 'Bob')")
           }
           assert(
-            insertPlans.flatMap(_.collectWithSubqueries { case w: CometIcebergWriteExec => w })
+            insertPlans
+              .flatMap(_.collectWithSubqueries { case w: CometIcebergWriteExec => w })
               .isEmpty,
             s"the write must fall back:\n${insertPlans.mkString("\n--\n")}")
           val writeReasons = insertPlans.flatMap(new ExtendedExplainInfo().getFallbackReasons)
@@ -918,18 +919,14 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
   test("iceberg abfss scan: one store per scan, abfs and abfss of a container are one store") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     val (_, multi) = planIcebergScanOverHdfs(
-      Seq(
-        s"$abfsPrefix/t/1.parquet",
-        "abfss://other@acct.dfs.core.windows.net/t/2.parquet"),
+      Seq(s"$abfsPrefix/t/1.parquet", "abfss://other@acct.dfs.core.windows.net/t/2.parquet"),
       metadataPrefix = abfsPrefix)
     assert(
       abfsReasonsMatching(multi, "more than one ABFS container or account"),
       s"two containers must fall back: $multi")
 
     val (claimed, reasons) = planIcebergScanOverHdfs(
-      Seq(
-        s"$abfsPrefix/t/1.parquet",
-        "abfss://data@ACCT.dfs.core.windows.net:443/t/2.parquet"),
+      Seq(s"$abfsPrefix/t/1.parquet", "abfss://data@ACCT.dfs.core.windows.net:443/t/2.parquet"),
       metadataPrefix = abfsPrefix)
     assert(
       claimed.nonEmpty,
@@ -938,7 +935,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
 
   test("iceberg abfs scan: plain-HTTP abfs is read natively only without always.use.https") {
     assume(icebergAvailable, "Iceberg not available in classpath")
-    val files = Seq(s"$abfsPrefix/t/1.parquet", "abfs://data@acct.dfs.core.windows.net/t/2.parquet")
+    val files =
+      Seq(s"$abfsPrefix/t/1.parquet", "abfs://data@acct.dfs.core.windows.net/t/2.parquet")
     val (claimed, reasons) = planIcebergScanOverHdfs(files, metadataPrefix = abfsPrefix)
     assert(
       claimed.isEmpty && abfsReasonsMatching(reasons, "use abfss://"),
