@@ -28,7 +28,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StructArray};
-use arrow::datatypes::{DataType, Field, Int32Type, Int64Type, Schema as ArrowSchema, SchemaRef};
+use arrow::datatypes::{
+    DataType, Field, Fields, Int32Type, Int64Type, Schema as ArrowSchema, SchemaRef,
+};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -46,6 +48,7 @@ use datafusion::physical_plan::{
 use futures::TryStreamExt;
 use iceberg::arrow::delete_file_loader::load_file_scoped_position_deletes;
 use iceberg::arrow::{arrow_struct_to_literal, schema_to_arrow_schema, type_to_arrow_type};
+use iceberg::delete_vector::DeleteVector;
 use iceberg::io::FileIO;
 use iceberg::scan::FileScanTaskDeleteFile;
 use iceberg::spec::{
@@ -66,7 +69,7 @@ use prost::Message;
 
 use datafusion_comet_proto::spark_operator::{
     IcebergDeleteGranularity, IcebergDeleteManifest, IcebergDeltaTaskPayload, IcebergDeltaWrite,
-    IcebergRewritableDeletes, IcebergWriteCommon,
+    IcebergRewritableDeleteFile, IcebergWriteCommon,
 };
 
 use crate::cloud::s3::credential_bridge::AccessMode;
@@ -104,7 +107,8 @@ struct DeltaWriteTask {
     iceberg_schema: IcebergSchemaRef,
     specs: HashMap<i32, DeltaPartitionSpec>,
     file_granularity: bool,
-    rewritable_deletes: Vec<IcebergRewritableDeletes>,
+    /// By data file path.
+    rewritable_deletes: HashMap<String, Vec<IcebergRewritableDeleteFile>>,
     writer_properties: WriterProperties,
     target_file_size: usize,
     partition_id: Option<i32>,
@@ -156,7 +160,11 @@ impl IcebergDeltaWriteExec {
                 iceberg_schema,
                 specs,
                 file_granularity: granularity == IcebergDeleteGranularity::File,
-                rewritable_deletes: proto.rewritable_deletes,
+                rewritable_deletes: proto
+                    .rewritable_deletes
+                    .into_iter()
+                    .map(|deletes| (deletes.data_file_path, deletes.delete_files))
+                    .collect(),
                 writer_properties,
                 target_file_size: proto.target_delete_file_size_bytes as usize,
                 partition_id: proto.partition_id,
@@ -333,7 +341,7 @@ impl DeltaWriteTask {
                 reservation.try_resize(router.memory_size)?;
             }
             let _timer = write_time.timer();
-            router.close().await
+            router.close(&reservation).await
         }
         .await;
         match written {
@@ -358,6 +366,33 @@ impl DeltaWriteTask {
         .map_err(iceberg_err)
     }
 
+    /// Loads a delete file that this task's output replaces. It can be older than the write's data
+    /// location, so it is read as a scan would read it.
+    async fn load_deletes(
+        &self,
+        data_file_path: &str,
+        delete_file: &IcebergRewritableDeleteFile,
+    ) -> DFResult<DeleteVector> {
+        let common = &self.common;
+        let file_io = load_file_io(
+            &common.catalog_properties.clone().into_iter().collect(),
+            &delete_file.file_path,
+            &common.catalog_name,
+            AccessMode::Read,
+        )?;
+        let task = FileScanTaskDeleteFile::builder()
+            .with_file_path(delete_file.file_path.clone())
+            .with_file_size_in_bytes(delete_file.file_size_in_bytes)
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(delete_file.partition_spec_id)
+            .build()
+            .map_err(iceberg_err)?;
+        load_file_scoped_position_deletes(&file_io, &task, data_file_path)
+            .await
+            .map_err(iceberg_err)
+    }
+
     fn spec(&self, spec_id: i32) -> DFResult<&DeltaPartitionSpec> {
         self.specs.get(&spec_id).ok_or_else(|| {
             DataFusionError::Internal(format!(
@@ -377,10 +412,17 @@ struct DeleteRouter<'a> {
     batch_schema: SchemaRef,
     /// The data files seen so far, by path.
     files: HashMap<String, RoutedFile>,
-    /// Each writer with its partition spec id.
-    writers: Vec<(i32, DeleteWriter)>,
+    writers: Vec<RoutedWriter>,
     /// Unused when every data file has a writer of its own.
     writer_by_partition: HashMap<(i32, IcebergStruct), usize>,
+    memory_size: usize,
+}
+
+struct RoutedWriter {
+    inner: DeleteWriter,
+    spec_id: i32,
+    /// The one data file whose deletes this writer takes, with FILE granularity.
+    data_file: Option<String>,
     memory_size: usize,
 }
 
@@ -393,6 +435,18 @@ struct RoutedFile {
 }
 
 impl RoutedFile {
+    /// Counts positions added to the file's writer, and returns by how much
+    /// [`memory_size`](Self::memory_size) grew.
+    fn add(&mut self, path: &str, num_positions: u64, max_position: u64) -> usize {
+        let before = match self.num_positions {
+            0 => 0,
+            _ => self.memory_size(path),
+        };
+        self.num_positions += num_positions;
+        self.max_position = self.max_position.max(max_position);
+        self.memory_size(path) - before
+    }
+
     /// An estimate from above of what a writer holds for this file, because roaring bitmaps do not
     /// report their size. A bitmap keeps up to 64Ki positions per container, at up to two bytes
     /// each, in a vector that may have grown to twice what it holds.
@@ -447,7 +501,7 @@ impl DeleteRouter<'_> {
                 .unwrap_or(batch.num_rows());
             if !self.files.contains_key(path) {
                 let partition = self.task.spec(spec_id)?.partition(partitions, start)?;
-                let writer = self.writer_for(spec_id, partition).await?;
+                let writer = self.writer_for(path, spec_id, partition).await?;
                 self.files.insert(
                     path.to_string(),
                     RoutedFile {
@@ -457,8 +511,6 @@ impl DeleteRouter<'_> {
                         max_position: 0,
                     },
                 );
-            } else {
-                self.memory_size -= self.files[path].memory_size(path);
             }
             let file = self.files.get_mut(path).unwrap();
             if file.spec_id != spec_id {
@@ -467,21 +519,27 @@ impl DeleteRouter<'_> {
                     file.spec_id
                 )));
             }
-            self.writers[file.writer]
-                .1
+            let max_position = positions[start..end].iter().copied().max().unwrap_or(0);
+            let writer = &mut self.writers[file.writer];
+            writer
+                .inner
                 .write(deletes.slice(start, end - start))
                 .await
                 .map_err(iceberg_err)?;
-            file.num_positions += (end - start) as u64;
-            let max = positions[start..end].iter().copied().max().unwrap_or(0);
-            file.max_position = file.max_position.max(max as u64);
-            self.memory_size += file.memory_size(path);
+            let growth = file.add(path, (end - start) as u64, max_position as u64);
+            writer.memory_size += growth;
+            self.memory_size += growth;
             start = end;
         }
         Ok(())
     }
 
-    async fn writer_for(&mut self, spec_id: i32, partition: IcebergStruct) -> DFResult<usize> {
+    async fn writer_for(
+        &mut self,
+        path: &str,
+        spec_id: i32,
+        partition: IcebergStruct,
+    ) -> DFResult<usize> {
         let index = self.writers.len();
         if !self.task.file_granularity {
             let existing = *self
@@ -512,52 +570,42 @@ impl DeleteRouter<'_> {
             )))
             .await
             .map_err(iceberg_err)?;
-        self.writers.push((spec_id, writer));
+        self.writers.push(RoutedWriter {
+            inner: writer,
+            spec_id,
+            data_file: self.task.file_granularity.then(|| path.to_string()),
+            memory_size: 0,
+        });
         Ok(index)
     }
 
-    /// Adds the rows of the delete files that this task's output replaces, as iceberg-java's
-    /// `SortingPositionOnlyDeleteWriter` does with its previous deletes. Returns their paths.
-    async fn merge_rewritable_deletes(&mut self) -> DFResult<Vec<String>> {
-        let mut rewritten = Vec::new();
-        for deletes in &self.task.rewritable_deletes {
-            let Some(file) = self.files.get(&deletes.data_file_path) else {
-                continue;
-            };
-            for delete_file in &deletes.delete_files {
-                let task = FileScanTaskDeleteFile::builder()
-                    .with_file_path(delete_file.file_path.clone())
-                    .with_file_size_in_bytes(delete_file.file_size_in_bytes)
-                    .with_file_type(DataContentType::PositionDeletes)
-                    .with_file_format(DataFileFormat::Parquet)
-                    .with_partition_spec_id(delete_file.partition_spec_id)
-                    .build()
-                    .map_err(iceberg_err)?;
-                let positions = load_file_scoped_position_deletes(
-                    &self.file_io,
-                    &task,
-                    &deletes.data_file_path,
-                )
-                .await
-                .map_err(iceberg_err)?;
-                self.writers[file.writer]
-                    .1
-                    .merge(&deletes.data_file_path, positions)
-                    .map_err(iceberg_err)?;
-                rewritten.push(delete_file.file_path.clone());
-            }
-        }
-        Ok(rewritten)
-    }
-
-    async fn close(mut self) -> DFResult<IcebergDeltaTaskPayload> {
-        let rewritten_delete_files = self.merge_rewritable_deletes().await?;
+    /// Writes the delete files one writer at a time, giving back each writer's memory before the
+    /// next one loads the deletes it rewrites.
+    async fn close(mut self, reservation: &MemoryReservation) -> DFResult<IcebergDeltaTaskPayload> {
+        let mut rewritten_delete_files = Vec::new();
         let mut files_by_spec: BTreeMap<i32, Vec<DataFile>> = BTreeMap::new();
-        for (spec_id, mut writer) in self.writers {
+        for mut writer in std::mem::take(&mut self.writers) {
+            if let Some(path) = &writer.data_file {
+                let delete_files = self.task.rewritable_deletes.get(path);
+                for delete_file in delete_files.map_or(&[][..], Vec::as_slice) {
+                    let positions = self.task.load_deletes(path, delete_file).await?;
+                    if let Some(max_position) = positions.iter().last() {
+                        let file = self.files.get_mut(path).unwrap();
+                        let growth = file.add(path, positions.len(), max_position);
+                        writer.memory_size += growth;
+                        self.memory_size += growth;
+                        reservation.try_resize(self.memory_size)?;
+                    }
+                    writer.inner.merge(path, positions).map_err(iceberg_err)?;
+                    rewritten_delete_files.push(delete_file.file_path.clone());
+                }
+            }
             files_by_spec
-                .entry(spec_id)
+                .entry(writer.spec_id)
                 .or_default()
-                .extend(writer.close().await.map_err(iceberg_err)?);
+                .extend(writer.inner.close().await.map_err(iceberg_err)?);
+            self.memory_size -= writer.memory_size;
+            reservation.try_resize(self.memory_size)?;
         }
         let mut delete_manifests = Vec::with_capacity(files_by_spec.len());
         for (partition_spec_id, files) in files_by_spec {
@@ -590,6 +638,8 @@ impl DeleteRouter<'_> {
 struct DeltaPartitionSpec {
     spec: PartitionSpecRef,
     partition_type: StructType,
+    /// `partition_type` as Arrow fields.
+    partition_fields: Fields,
     partition_ordinals: Vec<usize>,
 }
 
@@ -606,6 +656,7 @@ impl DeltaPartitionSpec {
             return Ok(Self {
                 spec,
                 partition_type: StructType::new(vec![]),
+                partition_fields: Fields::empty(),
                 partition_ordinals: vec![],
             });
         }
@@ -618,9 +669,17 @@ impl DeltaPartitionSpec {
                 spec.spec_id()
             )));
         }
+        let DataType::Struct(partition_fields) =
+            type_to_arrow_type(&Type::Struct(partition_type.clone())).map_err(iceberg_err)?
+        else {
+            return Err(DataFusionError::Internal(
+                "Iceberg partition type is not an Arrow struct".into(),
+            ));
+        };
         Ok(Self {
             spec,
             partition_type,
+            partition_fields,
             partition_ordinals: partition_ordinals.into_iter().map(|o| o as usize).collect(),
         })
     }
@@ -636,17 +695,10 @@ impl DeltaPartitionSpec {
                 self.spec.spec_id()
             )));
         }
-        let DataType::Struct(fields) =
-            type_to_arrow_type(&Type::Struct(self.partition_type.clone())).map_err(iceberg_err)?
-        else {
-            return Err(DataFusionError::Internal(
-                "Iceberg partition type is not an Arrow struct".into(),
-            ));
-        };
         let columns = self
             .partition_ordinals
             .iter()
-            .zip(fields.iter())
+            .zip(self.partition_fields.iter())
             .map(|(&ordinal, field)| {
                 let column = unified.columns().get(ordinal).ok_or_else(|| {
                     DataFusionError::Internal(format!(
@@ -656,7 +708,11 @@ impl DeltaPartitionSpec {
                 cast(&column.slice(row, 1), field.data_type())
             })
             .collect::<DFResult<Vec<_>>>()?;
-        let partition: ArrayRef = Arc::new(StructArray::try_new(fields, columns, None)?);
+        let partition: ArrayRef = Arc::new(StructArray::try_new(
+            self.partition_fields.clone(),
+            columns,
+            None,
+        )?);
         let literals =
             arrow_struct_to_literal(&partition, &self.partition_type).map_err(iceberg_err)?;
         match literals.into_iter().next().flatten() {
@@ -701,10 +757,11 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_comet_proto::spark_operator::{
         CompressionCodec, IcebergDeltaPartitionSpec, IcebergParquetWriteSettings,
-        IcebergRewritableDeleteFile,
+        IcebergRewritableDeletes,
     };
     use futures::StreamExt;
-    use iceberg::spec::Manifest;
+    use iceberg::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
+    use iceberg::spec::{Datum, Manifest};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use tempfile::TempDir;
 
@@ -802,6 +859,14 @@ mod tests {
             .unwrap()
             .execute(0, context)
             .unwrap()
+    }
+
+    fn context_with_memory(bytes: usize) -> Arc<TaskContext> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes)))
+            .build_arc()
+            .unwrap();
+        Arc::new(TaskContext::default().with_runtime(runtime))
     }
 
     async fn run(proto: IcebergDeltaWrite, batches: Vec<RecordBatch>) -> IcebergDeltaTaskPayload {
@@ -1065,15 +1130,10 @@ mod tests {
     async fn buffered_deletes_are_charged_to_the_memory_pool() {
         let dir = TempDir::new().unwrap();
         let input: Vec<_> = (0..10_000).map(|pos| ("u1", pos, 0, None, None)).collect();
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(GreedyMemoryPool::new(10_000)))
-            .build_arc()
-            .unwrap();
-        let context = Arc::new(TaskContext::default().with_runtime(runtime));
         let error = execute(
             proto(&dir, IcebergDeleteGranularity::File),
             vec![batch(&input)],
-            context,
+            context_with_memory(10_000),
         )
         .try_collect::<Vec<_>>()
         .await
@@ -1082,6 +1142,80 @@ mod tests {
             error.find_root(),
             DataFusionError::ResourcesExhausted(_)
         ));
+        assert_eq!(num_files(&dir), 0);
+    }
+
+    #[tokio::test]
+    async fn rewritten_deletes_are_charged_to_the_memory_pool() {
+        let dir = TempDir::new().unwrap();
+        let existing: Vec<_> = (0..10_000).map(|pos| ("a", pos, 0, None, None)).collect();
+        let first = run(
+            proto(&dir, IcebergDeleteGranularity::File),
+            vec![batch(&existing)],
+        )
+        .await;
+        let manifest = Manifest::parse_avro(&first.delete_manifests[0].manifest).unwrap();
+        let entry = &manifest.entries()[0];
+        let mut second = proto(&dir, IcebergDeleteGranularity::File);
+        second.common.as_mut().unwrap().operation_id = "op2".to_string();
+        second.rewritable_deletes = vec![IcebergRewritableDeletes {
+            data_file_path: "a".to_string(),
+            delete_files: vec![IcebergRewritableDeleteFile {
+                file_path: entry.file_path().to_string(),
+                file_size_in_bytes: entry.data_file().file_size_in_bytes(),
+                partition_spec_id: 0,
+            }],
+        }];
+        let error = execute(
+            second,
+            vec![batch(&[("a", 20_000, 0, None, None)])],
+            context_with_memory(10_000),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.find_root(),
+            DataFusionError::ResourcesExhausted(_)
+        ));
+        assert_eq!(num_files(&dir), 1, "only the existing delete file is left");
+    }
+
+    /// iceberg-java recognizes a file-scoped delete file by the equal bounds of its `file_path`.
+    #[tokio::test]
+    async fn file_scoped_deletes_have_equal_path_bounds() {
+        let dir = TempDir::new().unwrap();
+        let path = format!("s3://bucket/{}/data.parquet", "long-directory/".repeat(20));
+        let payload = run(
+            proto(&dir, IcebergDeleteGranularity::File),
+            vec![batch(&[
+                (&path, 1, 0, None, None),
+                (&path, 2, 0, None, None),
+            ])],
+        )
+        .await;
+        let manifest = Manifest::parse_avro(&payload.delete_manifests[0].manifest).unwrap();
+        let file = manifest.entries()[0].data_file();
+        let expected = Some(Datum::string(&path));
+        for bounds in [file.lower_bounds(), file.upper_bounds()] {
+            assert_eq!(
+                bounds.get(&RESERVED_FIELD_ID_DELETE_FILE_PATH),
+                expected.as_ref()
+            );
+        }
+    }
+
+    /// Dropping the source column of an `identity` field loses the type of its partition values, so
+    /// the delete file could not carry the one its data file has.
+    #[tokio::test]
+    async fn partition_value_of_unknown_type_fails_the_task() {
+        let dir = TempDir::new().unwrap();
+        let mut proto = proto(&dir, IcebergDeleteGranularity::File);
+        proto.partition_specs = vec![IcebergDeltaPartitionSpec {
+            partition_spec_json: BY_ID.replace("\"source-id\":1,", "\"source-id\":99,"),
+            partition_ordinals: vec![0],
+        }];
+        run_err(proto, batch(&[("a", 1, 1, Some(10), None)])).await;
         assert_eq!(num_files(&dir), 0);
     }
 

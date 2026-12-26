@@ -910,6 +910,7 @@ enum IcebergDeleteGranularity {
 }
 
 // A partition spec that the data files being deleted from may have been written with.
+// The planner leaves the write to iceberg-java if a source column of a partitioned spec was dropped.
 message IcebergDeltaPartitionSpec {
   // Iceberg `PartitionSpecParser.toJson(spec)`. Carries the spec id inside the JSON.
   string partition_spec_json = 1;
