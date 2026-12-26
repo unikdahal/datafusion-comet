@@ -57,8 +57,8 @@ use futures::TryStreamExt;
 use iceberg::arrow::arrow_struct_to_literal;
 use iceberg::io::{FileIO, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage};
 use iceberg::spec::{
-    DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestWriterBuilder, PartitionKey,
-    PartitionSpec, PartitionSpecRef, PrimitiveType, Schema as IcebergSchema,
+    DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestContentType, ManifestWriterBuilder,
+    PartitionKey, PartitionSpec, PartitionSpecRef, PrimitiveType, Schema as IcebergSchema,
     SchemaRef as IcebergSchemaRef, Struct as IcebergStruct, StructType, Type,
 };
 use iceberg::writer::base_writer::data_file_writer::{DataFileWriter, DataFileWriterBuilder};
@@ -564,16 +564,25 @@ impl FileWrite for CountingFileWrite {
 /// files it created. The recorded locations let `delete_task_files` clean up after a failure the
 /// way iceberg-java's `DataWriter.abort()` does.
 #[derive(Clone, Debug)]
-struct TrackingLocationGenerator {
+pub(super) struct TrackingLocationGenerator {
     inner: CometLocationGenerator,
     locations: Arc<Mutex<Vec<String>>>,
 }
 
 impl TrackingLocationGenerator {
-    fn new(inner: CometLocationGenerator) -> Self {
+    pub(super) fn new(inner: CometLocationGenerator) -> Self {
         Self {
             inner,
             locations: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// A generator over `inner` that records into the same list as `self`, for a task whose files
+    /// span several partition specs.
+    pub(super) fn sharing_locations(&self, inner: CometLocationGenerator) -> Self {
+        Self {
+            inner,
+            locations: Arc::clone(&self.locations),
         }
     }
 
@@ -603,15 +612,24 @@ impl LocationGenerator for TrackingLocationGenerator {
 /// releases the plan, dropping this future mid-flight. The guard turns that drop into the same
 /// cleanup the explicit error path performs. It stays armed until the JVM polls past the output
 /// batch, after recording the locations in its task-failure listener.
-struct AbortOnDrop {
+pub(super) struct AbortOnDrop {
     file_io: FileIO,
     generator: TrackingLocationGenerator,
     armed: bool,
 }
 
 impl AbortOnDrop {
+    /// Takes ownership of every location `generator` hands out, now or later.
+    pub(super) fn new(file_io: FileIO, generator: TrackingLocationGenerator) -> Self {
+        Self {
+            file_io,
+            generator,
+            armed: true,
+        }
+    }
+
     /// Every location the task's writers were handed, in the order they were generated.
-    fn locations(&self) -> Vec<String> {
+    pub(super) fn locations(&self) -> Vec<String> {
         self.generator.locations()
     }
 
@@ -630,7 +648,7 @@ impl AbortOnDrop {
     /// immediately, and leave the remaining files with no owner. Re-deleting a file that the
     /// cancelled run already removed is harmless, since `delete_task_files` is best effort and
     /// logs rather than fails.
-    async fn abort(&mut self) {
+    pub(super) async fn abort(&mut self) {
         delete_task_files(&self.file_io, self.generator.locations()).await;
         self.armed = false;
     }
@@ -673,7 +691,7 @@ impl Drop for AbortOnDrop {
 /// and then polls once more to verify that the stream ended. Keep native cleanup armed through
 /// that last poll: a cancelled task or a failure decoding the locations before then must still
 /// delete the files, even though the output batch was successfully constructed.
-fn output_with_cleanup_ack(
+pub(super) fn output_with_cleanup_ack(
     batch: RecordBatch,
     abort_guard: AbortOnDrop,
 ) -> impl futures::Stream<Item = DFResult<RecordBatch>> + Send {
@@ -1043,11 +1061,7 @@ async fn run_write_task(
         open_files: open_files.clone(),
         storage: StorageWrites::for_location(&common.data_location),
     };
-    let mut abort_guard = AbortOnDrop {
-        file_io,
-        generator: location_generator,
-        armed: true,
-    };
+    let mut abort_guard = AbortOnDrop::new(file_io, location_generator);
 
     let unpartitioned = partition_spec.is_unpartitioned();
     let splitter = || {
@@ -1494,7 +1508,7 @@ fn is_refusal(e: &DataFusionError) -> bool {
     matches!(e.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 
-fn parse_iceberg_schema(json: &str) -> DFResult<IcebergSchemaRef> {
+pub(super) fn parse_iceberg_schema(json: &str) -> DFResult<IcebergSchemaRef> {
     let schema: IcebergSchema = serde_json::from_str(json).map_err(|e| {
         DataFusionError::Internal(format!("Failed to parse iceberg schema JSON: {e}"))
     })?;
@@ -1517,14 +1531,14 @@ fn parse_iceberg_schema(json: &str) -> DFResult<IcebergSchemaRef> {
     Ok(Arc::new(schema))
 }
 
-fn parse_partition_spec(json: &str) -> DFResult<PartitionSpecRef> {
+pub(super) fn parse_partition_spec(json: &str) -> DFResult<PartitionSpecRef> {
     let spec: PartitionSpec = serde_json::from_str(json).map_err(|e| {
         DataFusionError::Internal(format!("Failed to parse partition spec JSON: {e}"))
     })?;
     Ok(Arc::new(spec))
 }
 
-fn iceberg_err(e: iceberg::Error) -> DataFusionError {
+pub(super) fn iceberg_err(e: iceberg::Error) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
@@ -1652,7 +1666,11 @@ fn decorate_batch_with_field_ids(
     RecordBatch::try_new(Arc::clone(target_schema), casted).map_err(DataFusionError::from)
 }
 
-fn file_name_prefix(partition_id: i32, task_attempt_id: i64, operation_id: &str) -> String {
+pub(super) fn file_name_prefix(
+    partition_id: i32,
+    task_attempt_id: i64,
+    operation_id: &str,
+) -> String {
     format!("{partition_id:05}-{task_attempt_id:05}-{operation_id}")
 }
 
@@ -2214,6 +2232,29 @@ async fn encode_data_files_as_manifest(
     task_attempt_id: Option<i64>,
     operation_id: &str,
 ) -> DFResult<Vec<u8>> {
+    encode_files_as_manifest(
+        data_files,
+        ManifestContentType::Data,
+        iceberg_schema,
+        partition_spec,
+        partition_id,
+        task_attempt_id,
+        operation_id,
+    )
+    .await
+}
+
+/// [`encode_data_files_as_manifest`] for either kind of manifest. A manifest holds data files or
+/// delete files, never both.
+pub(super) async fn encode_files_as_manifest(
+    files: Vec<DataFile>,
+    content: ManifestContentType,
+    iceberg_schema: IcebergSchemaRef,
+    partition_spec: PartitionSpecRef,
+    partition_id: Option<i32>,
+    task_attempt_id: Option<i64>,
+    operation_id: &str,
+) -> DFResult<Vec<u8>> {
     // The manifest is assembled entirely in-process via the `memory` scheme, so the credential
     // dispatch key / access mode are inert here. Each opendal memory backend owns a fresh
     // in-process store (no process-global state), so the manifest bytes are freed when this
@@ -2226,17 +2267,18 @@ async fn encode_data_files_as_manifest(
         operation_id,
     );
     let output_file = memory_io.new_output(&path).map_err(iceberg_err)?;
-    let mut manifest_writer = ManifestWriterBuilder::new(
+    let builder = ManifestWriterBuilder::new(
         output_file,
         None,
         iceberg_schema,
         manifest_partition_spec(&partition_spec),
-    )
-    .build_v2_data();
-    for data_file in data_files {
-        manifest_writer
-            .add_file(data_file, 0)
-            .map_err(iceberg_err)?;
+    );
+    let mut manifest_writer = match content {
+        ManifestContentType::Data => builder.build_v2_data(),
+        ManifestContentType::Deletes => builder.build_v2_deletes(),
+    };
+    for file in files {
+        manifest_writer.add_file(file, 0).map_err(iceberg_err)?;
     }
     manifest_writer
         .write_manifest_file()
@@ -2297,7 +2339,7 @@ fn encode_locations(locations: &[String]) -> Vec<u8> {
     encoded
 }
 
-fn build_output_batch(
+pub(super) fn build_output_batch(
     manifest_bytes: Vec<u8>,
     locations: &[String],
     output_schema: &SchemaRef,
@@ -2318,7 +2360,9 @@ fn build_output_batch(
 /// (which has no footer-stat truncation). Iceberg's metrics modes
 /// (`write.metadata.metrics.*`) do not apply here: they shape the *manifest* metrics, which
 /// the JVM re-derives from the footer with Iceberg's own `MetricsConfig` logic before commit.
-fn build_writer_properties(settings: &IcebergParquetWriteSettings) -> DFResult<WriterProperties> {
+pub(super) fn build_writer_properties(
+    settings: &IcebergParquetWriteSettings,
+) -> DFResult<WriterProperties> {
     let compression = compression_from_proto(settings.compression, settings.compression_level)?;
     Ok(WriterProperties::builder()
         .set_compression(compression)

@@ -28,7 +28,10 @@ use super::{
 };
 use crate::{
     execution::{
-        operators::{ExecutionError, IcebergWriteExec, ParquetCompression, ParquetWriterExec},
+        operators::{
+            ExecutionError, IcebergDeltaWriteExec, IcebergWriteExec, ParquetCompression,
+            ParquetWriterExec,
+        },
         spark_plan::SparkPlan,
     },
     extract_op,
@@ -55,6 +58,40 @@ impl OperatorBuilder for IcebergWriteBuilder {
         let exec = Arc::new(IcebergWriteExec::try_new(
             Arc::clone(&child.native_plan),
             iceberg_write.clone(),
+        )?);
+
+        Ok((
+            scans,
+            shuffle_scans,
+            Arc::new(SparkPlan::new(
+                spark_plan.plan_id,
+                exec,
+                vec![Arc::clone(&child)],
+            )),
+        ))
+    }
+}
+
+/// Builder for native Iceberg position-delta writes.
+pub struct IcebergDeltaWriteBuilder;
+
+impl OperatorBuilder for IcebergDeltaWriteBuilder {
+    fn build(
+        &self,
+        spark_plan: &Operator,
+        inputs: &mut Vec<Arc<Global<JObject<'static>>>>,
+        partition_count: usize,
+        planner: &PhysicalPlanner,
+    ) -> PlanCreationResult {
+        let delta_write = extract_op!(spark_plan, IcebergDeltaWrite);
+        let children = &spark_plan.children;
+
+        assert_eq!(children.len(), 1);
+        let (scans, shuffle_scans, child) =
+            planner.create_plan(&children[0], inputs, partition_count)?;
+        let exec = Arc::new(IcebergDeltaWriteExec::try_new(
+            Arc::clone(&child.native_plan),
+            delta_write.clone(),
         )?);
 
         Ok((

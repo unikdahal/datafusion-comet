@@ -35,6 +35,8 @@ pub(crate) use dynamic_filter::{
 };
 pub(crate) mod iceberg_common;
 pub use iceberg_common::clear_file_io_cache;
+mod iceberg_delta_write;
+pub use iceberg_delta_write::IcebergDeltaWriteExec;
 mod iceberg_dictionary;
 mod iceberg_narrow_types;
 /// Reached by `benches/iceberg_dictionary_chooser.rs` only.

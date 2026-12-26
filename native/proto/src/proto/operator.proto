@@ -73,6 +73,7 @@ message Operator {
     ArrowPythonUdf arrow_python_udf = 123;
     CrossJoin cross_join = 124;
     TextScan text_scan = 125;
+    IcebergDeltaWrite iceberg_delta_write = 126;
     // Extension point for optional, out-of-tree contrib scans (Delta, Lance, ...). The concrete
     // scan message (e.g. `DeltaScan`) is packed into this envelope on the JVM side and dispatched
     // by `type_url` on the native side. Using a single permanent field -- rather than a new oneof
@@ -898,6 +899,82 @@ message IcebergWrite {
 
   // Spark `TaskContext.get().taskAttemptId()`.
   optional int64 task_attempt_id = 3;
+}
+
+// How position deletes are grouped into delete files (Iceberg `write.delete.granularity`).
+enum IcebergDeleteGranularity {
+  // One delete file covers every data file of a partition.
+  ICEBERG_DELETE_GRANULARITY_PARTITION = 0;
+  // One delete file per data file.
+  ICEBERG_DELETE_GRANULARITY_FILE = 1;
+}
+
+// A partition spec that the data files being deleted from may have been written with.
+// The planner leaves the write to iceberg-java if a source column of a partitioned spec was dropped.
+message IcebergDeltaPartitionSpec {
+  // Iceberg `PartitionSpecParser.toJson(spec)`. Carries the spec id inside the JSON.
+  string partition_spec_json = 1;
+
+  // For each field of the spec, its ordinal in the `_partition` metadata column, which is a struct
+  // over the fields of every spec of the table.
+  repeated uint32 partition_ordinals = 2;
+}
+
+// Iceberg position-delta write (Spark's `WriteDelta`), for merge-on-read DELETE on a format
+// version 2 table. The input columns are, in order: the operation code, `_file`, `_pos`,
+// `_spec_id` and `_partition`. Only the DELETE operation is supported so far.
+message IcebergDeltaWrite {
+  IcebergWriteCommon common = 1;
+
+  // `write.delete.parquet.*`, which fall back to the data file settings on the JVM side.
+  IcebergParquetWriteSettings delete_parquet_settings = 2;
+
+  // Iceberg `write.delete.target-file-size-bytes`.
+  uint64 target_delete_file_size_bytes = 3;
+
+  IcebergDeleteGranularity delete_granularity = 4;
+
+  repeated IcebergDeltaPartitionSpec partition_specs = 5;
+
+  // Delete files that a write with FILE granularity replaces: those scoped to one data file, for
+  // the data files the command scans. Empty with PARTITION granularity.
+  repeated IcebergRewritableDeletes rewritable_deletes = 6;
+
+  // Filled in per task, like the same fields of `IcebergWrite`.
+  optional int32 partition_id = 7;
+  optional int64 task_attempt_id = 8;
+}
+
+// The file-scoped position delete files that apply to one data file.
+message IcebergRewritableDeletes {
+  string data_file_path = 1;
+  repeated IcebergRewritableDeleteFile delete_files = 2;
+}
+
+message IcebergRewritableDeleteFile {
+  string file_path = 1;
+  uint64 file_size_in_bytes = 2;
+  int32 partition_spec_id = 3;
+}
+
+// What a position-delta write task hands to the JVM, which builds Iceberg's `DeltaTaskCommit`
+// from it.
+message IcebergDeltaTaskPayload {
+  repeated IcebergDeleteManifest delete_manifests = 1;
+
+  // Data files with at least one deleted row. The commit validates that they still exist.
+  repeated string referenced_data_files = 2;
+
+  // Paths of the `rewritable_deletes` whose rows the new delete files include. The commit removes
+  // them from the table.
+  repeated string rewritten_delete_files = 3;
+}
+
+// The task's delete files of one partition spec, as an Iceberg V2 delete manifest. A manifest
+// holds files of a single spec.
+message IcebergDeleteManifest {
+  int32 partition_spec_id = 1;
+  bytes manifest = 2;
 }
 
 message Projection {
