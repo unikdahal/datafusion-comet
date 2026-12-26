@@ -1536,18 +1536,23 @@ class CometJoinSuite extends CometTestBase {
   }
 
   // Comet runs a null-aware anti join in Spark when its streamed side is ordered. The NOT IN
-  // value reads both sides of the inner join, so the anti join stays above it.
+  // value reads both sides of the inner join, so the anti join stays above it. Spark 4.2 plans a
+  // null-aware anti join only when its right side is under the broadcast threshold, so the hint is
+  // what keeps the inner join from being broadcast.
   test("forceShuffledHashJoin keeps a hash join below a null-aware anti join a window reads") {
     withWindowOverJoinConf {
-      val (_, cometPlan) = checkSparkAnswer(
-        "SELECT big._1, big._2, small._2, count(*) OVER (PARTITION BY big._1) " +
-          "FROM big JOIN small ON big._1 = small._1 " +
-          "WHERE big._2 + small._2 NOT IN (SELECT _2 FROM mid WHERE _2 % 7 = 0)")
-      val antiJoins = collect(cometPlan) {
-        case j: CometBroadcastHashJoinExec if j.isNullAwareAntiJoin => j
+      withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10MB") {
+        val (_, cometPlan) = checkSparkAnswer(
+          "SELECT /*+ MERGE(small) */ big._1, big._2, small._2, " +
+            "count(*) OVER (PARTITION BY big._1) " +
+            "FROM big JOIN small ON big._1 = small._1 " +
+            "WHERE big._2 + small._2 NOT IN (SELECT _2 FROM mid WHERE _2 % 7 = 0)")
+        val antiJoins = collect(cometPlan) {
+          case j: CometBroadcastHashJoinExec if j.isNullAwareAntiJoin => j
+        }
+        assert(antiJoins.nonEmpty, cometPlan)
+        assert(collect(cometPlan) { case j: CometHashJoinExec => j }.nonEmpty, cometPlan)
       }
-      assert(antiJoins.nonEmpty, cometPlan)
-      assert(collect(cometPlan) { case j: CometHashJoinExec => j }.nonEmpty, cometPlan)
     }
   }
 
