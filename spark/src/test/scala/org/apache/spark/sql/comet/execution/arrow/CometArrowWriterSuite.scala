@@ -615,6 +615,82 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
     }
   }
 
+  private def withStructWriter(dt: StructType)(f: (ArrowWriter, StructVector) => Unit): Unit = {
+    val allocator = new RootAllocator(Long.MaxValue)
+    val schema = Utils.toArrowSchema(new StructType().add("st", dt), "UTC")
+    val struct = StructVector.empty("st", allocator)
+    val root = new VectorSchemaRoot(schema, Collections.singletonList[FieldVector](struct), 0)
+    try {
+      f(ArrowWriter.create(root, 2), struct)
+    } finally {
+      root.close()
+      allocator.close()
+    }
+  }
+
+  test("a projected columnar struct writes declared children on bulk and fallback paths") {
+    val projected = new StructType().add("i", IntegerType).add("a", ArrayType(IntegerType))
+    val v = new OnHeapColumnVector(3, projected.add("extra", LongType))
+    try {
+      v.getChild(0).putInt(0, 42)
+      v.getChild(0).putInt(1, 17)
+      v.getChild(1).putArray(0, 0, 0)
+      v.getChild(1).putArray(1, 0, 0)
+      val batch = new ColumnarBatch(Array[ColumnVector](v), 3)
+      withStructWriter(projected) { (writer, struct) =>
+        writer.writeColumns(batch, 0, 1)
+        v.putNull(2)
+        writer.writeColumns(batch, 1, 2)
+        writer.finish()
+        struct.size() shouldBe 2
+        val ints = struct.getChild("i").asInstanceOf[IntVector]
+        ints.get(0) shouldBe 42
+        ints.get(1) shouldBe 17
+        struct.isNull(2) shouldBe true
+      }
+    } finally {
+      v.close()
+    }
+  }
+
+  test("a projected struct rejects incompatible names, types and missing fields") {
+    val expected = new StructType().add("i", IntegerType).add("j", LongType)
+    Seq(
+      new StructType().add("x", IntegerType).add("j", LongType).add("k", IntegerType),
+      new StructType().add("i", LongType).add("j", LongType).add("k", IntegerType),
+      new StructType().add("i", IntegerType)).foreach { actual =>
+      val v = new OnHeapColumnVector(1, actual)
+      try {
+        withStructWriter(expected) { (writer, _) =>
+          intercept[IllegalArgumentException] {
+            writer.writeColumns(new ColumnarBatch(Array[ColumnVector](v), 1), 0, 1)
+          }
+        }
+      } finally {
+        v.close()
+      }
+    }
+  }
+
+  test("direct and nested structs require exact widths") {
+    val expected = new StructType().add("i", IntegerType)
+    withStructWriter(expected) { (writer, _) =>
+      intercept[IllegalArgumentException] {
+        writer.write(InternalRow(InternalRow(1, 2)))
+      }
+    }
+    val v = new OnHeapColumnVector(1, new StructType().add("s", expected.add("j", LongType)))
+    try {
+      withStructWriter(new StructType().add("s", expected)) { (writer, _) =>
+        intercept[IllegalArgumentException] {
+          writer.writeColumns(new ColumnarBatch(Array[ColumnVector](v), 1), 0, 1)
+        }
+      }
+    } finally {
+      v.close()
+    }
+  }
+
   test("fields of a null struct come out null when written as columns") {
     val dt = new StructType().add("i", IntegerType).add("s", StringType)
     val v = new OnHeapColumnVector(4, dt)

@@ -46,19 +46,27 @@ import org.apache.spark.unsafe.Platform
 private[arrow] object ArrowWriter {
   def create(root: VectorSchemaRoot, fixedWidthCapacity: Int): ArrowWriter = {
     require(fixedWidthCapacity >= 0, "Fixed-width capacity must be non-negative")
-    val children = root.getFieldVectors().asScala.map { vector =>
+    val children = root.getFieldVectors().asScala.zipWithIndex.map { case (vector, index) =>
+      val field = root.getSchema.getFields.get(index)
+      vector match {
+        case struct: StructVector if struct.size() == 0 && !field.getChildren.isEmpty =>
+          struct.initializeChildrenFromFields(field.getChildren)
+        case _ =>
+      }
       vector match {
         case fixedWidth: BaseFixedWidthVector =>
           fixedWidth.allocateNew(fixedWidthCapacity)
         case _ =>
           vector.allocateNew()
       }
-      createFieldWriter(vector)
+      createFieldWriter(vector, topLevel = true)
     }
     new ArrowWriter(root, children.toArray)
   }
 
-  private[sql] def createFieldWriter(vector: ValueVector): ArrowFieldWriter = {
+  private[sql] def createFieldWriter(
+      vector: ValueVector,
+      topLevel: Boolean = false): ArrowFieldWriter = {
     val field = vector.getField()
     (Utils.fromArrowField(field), vector) match {
       case (BooleanType, vector: BitVector) => new BooleanWriter(vector)
@@ -86,11 +94,11 @@ private[arrow] object ArrowWriter {
         val keyWriter = createFieldWriter(structVector.getChild(MapVector.KEY_NAME))
         val valueWriter = createFieldWriter(structVector.getChild(MapVector.VALUE_NAME))
         new MapWriter(vector, structVector, keyWriter, valueWriter)
-      case (StructType(_), vector: StructVector) =>
+      case (expected: StructType, vector: StructVector) =>
         val children = (0 until vector.size()).map { ordinal =>
           createFieldWriter(vector.getChildByOrdinal(ordinal))
         }
-        new StructWriter(vector, children.toArray)
+        new StructWriter(vector, children.toArray, expected, topLevel)
       case (NullType, vector: NullVector) => new NullWriter(vector)
       case (_: YearMonthIntervalType, vector: IntervalYearVector) =>
         new IntervalYearWriter(vector)
@@ -1712,7 +1720,9 @@ private[arrow] class ArrayWriter(val valueVector: ListVector, val elementWriter:
 
 private[arrow] class StructWriter(
     val valueVector: StructVector,
-    children: Array[ArrowFieldWriter])
+    children: Array[ArrowFieldWriter],
+    expected: StructType,
+    topLevel: Boolean)
     extends ArrowFieldWriter {
 
   override def setNull(): Unit = {
@@ -1726,17 +1736,22 @@ private[arrow] class StructWriter(
   }
 
   override def setValue(input: SpecializedGetters, ordinal: Int): Unit = {
-    input.getStruct(ordinal, children.length) match {
-      case unsafe: UnsafeRow =>
-        writeFields(unsafe)
-      case struct =>
-        var i = 0
-        valueVector.setIndexDefined(count)
-        while (i < struct.numFields) {
-          children(i).write(struct, i)
-          i += 1
-        }
-    }
+    val struct = input.getStruct(ordinal, children.length)
+    require(
+      struct.numFields == children.length,
+      s"Expected ${children.length} struct fields, got ${struct.numFields}")
+    writeStruct(struct)
+  }
+
+  private def writeStruct(struct: InternalRow): Unit = struct match {
+    case unsafe: UnsafeRow => writeFields(unsafe)
+    case _ =>
+      var i = 0
+      valueVector.setIndexDefined(count)
+      while (i < children.length) {
+        children(i).write(struct, i)
+        i += 1
+      }
   }
 
   // Each unsafe struct gets a view of its own, as in ArrayWriter.
@@ -1780,14 +1795,31 @@ private[arrow] class StructWriter(
   // done for Spark's own vectors, whose producers write those fields. A struct missing from a
   // Parquet file is the exception: Spark marks it all null and never writes its fields.
   override def writeColumnSlice(input: ColumnVector, startRow: Int, numRows: Int): Unit = {
+    if (numRows == 0) return
+    val actual = input.dataType().asInstanceOf[StructType]
+    val projected = topLevel && actual.length > children.length
+    require(
+      actual.length == children.length || projected,
+      s"Expected ${children.length} struct fields, got ${actual.length}")
+    if (projected) {
+      require(
+        DataType.equalsIgnoreNullability(StructType(actual.fields.take(children.length)), expected),
+        s"Cannot project $expected from $actual")
+    }
     val hasNull = input.hasNull
     val readsFields = input match {
       case vector: WritableColumnVector if ArrowFieldWriter.isSparkVector(vector) =>
         !vector.isAllNull && (!hasNull || childrenSupportNullMask)
       case _ => !hasNull
     }
-    if (numRows == 0 || !readsFields) {
-      super.writeColumnSlice(input, startRow, numRows)
+    if (!readsFields) {
+      // Only this path has the backing schema to validate a wider columnar row.
+      var row = startRow
+      while (row < startRow + numRows) {
+        if (input.isNullAt(row)) setNull() else writeStruct(input.getStruct(row))
+        count += 1
+        row += 1
+      }
       return
     }
     // Grows the validity buffer. The bit it sets is rewritten below.
