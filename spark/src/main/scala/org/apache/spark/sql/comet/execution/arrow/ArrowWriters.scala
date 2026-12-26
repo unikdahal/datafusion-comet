@@ -1803,7 +1803,9 @@ private[arrow] class StructWriter(
       s"Expected ${children.length} struct fields, got ${actual.length}")
     if (projected) {
       require(
-        DataType.equalsIgnoreNullability(StructType(actual.fields.take(children.length)), expected),
+        DataType.equalsIgnoreNullability(
+          StructType(actual.fields.take(children.length)),
+          expected),
         s"Cannot project $expected from $actual")
     }
     val hasNull = input.hasNull
