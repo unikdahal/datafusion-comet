@@ -28,7 +28,7 @@ import org.apache.comet.serde.CometOperatorSerde
 import org.apache.comet.serde.operator.CometMergeRows
 
 /**
- * Spark 4.1+ native MERGE requires a writer that consumes its semantic counters. Spark 4.2 also
+ * Spark 4.1+ native MERGE requires a writer that consumes its semantic counters. Spark 4.2+ also
  * allows the MergeRows child of an insert-only MERGE, whose write owns the summary itself.
  */
 object ShimCometMergeRows {

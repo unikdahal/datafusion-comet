@@ -34,8 +34,8 @@ import org.apache.spark.sql.util.QueryExecutionListener
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometSparkSessionExtensions.isSpark42Plus
+import org.apache.comet.serde.{Compatible, Unsupported}
 import org.apache.comet.serde.OperatorOuterClass.Operator
-import org.apache.comet.serde.Unsupported
 import org.apache.comet.serde.operator.CometMergeRows
 import org.apache.comet.shims.{MergeRowsMetricsShim, ShimCometMergeRows}
 
@@ -56,13 +56,14 @@ class CometMergeRowsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       .setMaster("local[5,2]")
   }
 
-  test("summary-free insert-only MergeRows requires Spark 4.2") {
+  test("summary-free insert-only MergeRows requires Spark 4.2+") {
     val input = spark.range(3)
     val op = CometMergeRowsSuite.insertOnlyMergeExec(input.queryExecution.sparkPlan)
 
     assert(ShimCometMergeRows.canRunWithoutMergeSummary(op) == isSpark42Plus)
     val childOp = Operator.newBuilder().build()
     if (isSpark42Plus) {
+      assert(CometMergeRows.getSupportLevel(op).isInstanceOf[Compatible])
       assert(
         CometMergeRows
           .convert(op, Operator.newBuilder(), childOp)
