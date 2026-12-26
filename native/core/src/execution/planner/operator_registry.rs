@@ -47,6 +47,7 @@ pub enum OperatorType {
     NativeScan,
     IcebergScan,
     IcebergWrite,
+    IcebergDeltaWrite,
     Projection,
     Filter,
     HashAgg,
@@ -193,10 +194,14 @@ impl OperatorRegistry {
 
     /// Register write operators
     fn register_write_operators(&mut self) {
-        use super::write::{IcebergWriteBuilder, ParquetWriterBuilder};
+        use super::write::{IcebergDeltaWriteBuilder, IcebergWriteBuilder, ParquetWriterBuilder};
 
         self.builders
             .insert(OperatorType::IcebergWrite, Box::new(IcebergWriteBuilder));
+        self.builders.insert(
+            OperatorType::IcebergDeltaWrite,
+            Box::new(IcebergDeltaWriteBuilder),
+        );
         self.builders
             .insert(OperatorType::ParquetWriter, Box::new(ParquetWriterBuilder));
     }
@@ -232,6 +237,7 @@ fn get_operator_type(spark_operator: &Operator) -> Option<OperatorType> {
         OpStruct::NativeScan(_) => Some(OperatorType::NativeScan),
         OpStruct::IcebergScan(_) => Some(OperatorType::IcebergScan),
         OpStruct::IcebergWrite(_) => Some(OperatorType::IcebergWrite),
+        OpStruct::IcebergDeltaWrite(_) => Some(OperatorType::IcebergDeltaWrite),
         OpStruct::ShuffleWriter(_) => Some(OperatorType::ShuffleWriter),
         OpStruct::ParquetWriter(_) => Some(OperatorType::ParquetWriter),
         OpStruct::Expand(_) => Some(OperatorType::Expand),
