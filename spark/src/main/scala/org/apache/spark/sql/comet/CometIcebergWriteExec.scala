@@ -174,6 +174,7 @@ case class CometIcebergWriteExec(
       .getSortOrderById(table, sortOrderId)
       .getOrElse(
         throw new IllegalStateException(s"Native Iceberg write: no sort order id=$sortOrderId"))
+    // Capturing this writer would serialize the child plan and its raw native operators per task.
     columnarRdd.mapPartitionsInternal { batches =>
       // Per-task: drain the native output (one row carrying one V2 data manifest and the locations
       // the task wrote), decode the manifest via Iceberg's `ManifestFiles.read` to recover
@@ -196,7 +197,7 @@ case class CometIcebergWriteExec(
       // native writer, or before its output reaches us, are cleaned up on the native side.
       val cleanup = new CometIcebergWriteExec.WrittenFileCleanup(tableIO)
       Option(TaskContext.get()).foreach(_.addTaskFailureListener(cleanup))
-      val manifestBytes = drainNativePayload(batches, cleanup)
+      val manifestBytes = CometIcebergWriteExec.drainNativePayload(batches, cleanup)
       val proj = UnsafeProjection.create(schemaTypes)
       val decoded =
         if (manifestBytes.isEmpty) new java.util.ArrayList[AnyRef]()
@@ -241,6 +242,10 @@ case class CometIcebergWriteExec(
     // column each (see `build_output_schema` in `iceberg_write.rs`).
     val numOutputCols = 2
     val capturedNativeOp = nativeOp
+    // Resolved on the driver: reading `metrics` or `child` inside the closure would capture this
+    // writer, and with it the child plan and its raw native operators, in every task.
+    val capturedMetrics = metrics
+    val childSchema = CometUtils.fromAttributes(child.output)
 
     childRDD.mapPartitionsInternal { iter =>
       val partitionId = TaskContext.getPartitionId()
@@ -252,7 +257,7 @@ case class CometIcebergWriteExec(
       // The root node still receives the native operator's own metrics by name (`write_time`);
       // the file/row/byte SQL metrics and the task OutputMetrics are populated in doExecute from
       // the decoded manifest instead.
-      val nativeMetrics = CometMetricNode(metrics, Nil)
+      val nativeMetrics = CometMetricNode(capturedMetrics, Nil)
 
       val taskNativeOp = {
         val icebergWrite = capturedNativeOp.getIcebergWrite.toBuilder
@@ -270,10 +275,7 @@ case class CometIcebergWriteExec(
 
       val execIterator = new CometExecIterator(
         CometExec.newIterId,
-        CometArrowStream.inputObjects(
-          iter,
-          CometUtils.fromAttributes(child.output),
-          "CometIcebergWriteExec"),
+        CometArrowStream.inputObjects(iter, childSchema, "CometIcebergWriteExec"),
         numOutputCols,
         planBytes,
         nativeMetrics,
@@ -285,6 +287,9 @@ case class CometIcebergWriteExec(
       execIterator
     }
   }
+}
+
+object CometIcebergWriteExec {
 
   /**
    * Drain a partition's columnar output. `iceberg_write.rs` always emits exactly one batch with
@@ -297,7 +302,7 @@ case class CometIcebergWriteExec(
    */
   private def drainNativePayload(
       batches: Iterator[ColumnarBatch],
-      cleanup: CometIcebergWriteExec.WrittenFileCleanup): Array[Byte] = {
+      cleanup: WrittenFileCleanup): Array[Byte] = {
     require(batches.hasNext, "iceberg_write produced no output batch for this task")
     val batch = batches.next()
     val payload =
@@ -308,10 +313,10 @@ case class CometIcebergWriteExec(
         require(
           batch.numCols() == 2,
           s"iceberg_write expected 2 output columns per task, got ${batch.numCols()}")
-        CometIcebergWriteExec.beforeNativeHandoff()
-        val locations = CometIcebergWriteExec.decodeLocations(batch.column(1).getBinary(0))
+        beforeNativeHandoff()
+        val locations = decodeLocations(batch.column(1).getBinary(0))
         cleanup.own(locations)
-        CometIcebergWriteExec.afterNativeHandoff(locations)
+        afterNativeHandoff(locations)
         batch.column(0).getBinary(0)
       } finally {
         batch.close()
@@ -319,9 +324,6 @@ case class CometIcebergWriteExec(
     require(!batches.hasNext, "iceberg_write produced more than one batch for this task")
     payload
   }
-}
-
-object CometIcebergWriteExec {
 
   // Local-executor test hook after the native output batch arrives but before the JVM decodes and
   // takes cleanup ownership of its locations. The callback is absent outside a scoped test.
