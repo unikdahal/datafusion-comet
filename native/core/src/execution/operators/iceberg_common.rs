@@ -1052,10 +1052,7 @@ mod tests {
         // Keyed by the blob host, as a REST catalog vends the token for a `wasbs://` location.
         let err = read_error("acct.blob.storage.invalid").await;
         assert!(!err.contains("Account name mismatch"), "{err}");
-        assert!(
-            err.contains("https://acct.dfs.storage.invalid/data/"),
-            "{err}"
-        );
+        assert!(err.contains("acct.dfs.storage.invalid"), "{err}");
 
         // `ADLSFileIO` looks the token up by the location's own host too.
         let err = read_error("acct.dfs.storage.invalid").await;

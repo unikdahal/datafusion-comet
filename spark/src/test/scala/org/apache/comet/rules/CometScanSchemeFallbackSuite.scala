@@ -910,17 +910,17 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       val ops = table.operations()
       val field = classOf[HadoopTableOperations].getDeclaredField("fileIO")
       field.setAccessible(true)
-      field.set(ops, newAdlsFileIO(ops.io()))
+      field.set(ops, adlsFileIOClass.getConstructor(classOf[FileIO]).newInstance(ops.io()))
       assert(table.asInstanceOf[Table].io().getClass.getSimpleName == "ADLSFileIO")
     }
   }
 
   /**
-   * A FileIO that carries iceberg-java's `ADLSFileIO` class name, which is what the gates go by,
-   * and reads through `delegate`. The real class cannot be loaded without the Azure SDK, which is
-   * not on the test classpath. Defined in a class loader of its own, so it shadows nothing.
+   * A FileIO class that carries iceberg-java's `ADLSFileIO` name, which is what the gates go by,
+   * and reads through the FileIO it is built with. The real class cannot be loaded without the
+   * Azure SDK, which is not on the test classpath.
    */
-  private def newAdlsFileIO(delegate: FileIO): FileIO = {
+  private lazy val adlsFileIOClass: Class[_ <: FileIO] = {
     val source =
       """package org.apache.iceberg.azure.adlsv2;
         |import org.apache.iceberg.io.*;
@@ -940,24 +940,15 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     val file = new File(dir, "ADLSFileIO.java")
     FileUtils.writeStringToFile(file, source, StandardCharsets.UTF_8)
     val iceberg = new File(classOf[FileIO].getProtectionDomain.getCodeSource.getLocation.toURI)
-    val exit = ToolProvider.getSystemJavaCompiler
-      .run(
-        null,
-        null,
-        null,
-        "-proc:none",
-        "-cp",
-        iceberg.getPath,
-        "-d",
-        dir.getPath,
-        file.getPath)
+    val args =
+      Seq("-proc:none", "-cp", iceberg.getPath, "-d", dir.getPath, file.getPath)
+    val exit = ToolProvider.getSystemJavaCompiler.run(null, null, null, args: _*)
     assert(exit == 0, "could not compile the ADLSFileIO stand-in")
     val name = "org.apache.iceberg.azure.adlsv2.ADLSFileIO"
     val bytes = FileUtils.readFileToByteArray(new File(dir, s"${name.replace('.', '/')}.class"))
-    val loader = new ClassLoader(classOf[FileIO].getClassLoader) {
-      def define(): Class[_] = defineClass(name, bytes, 0, bytes.length)
-    }
-    loader.define().getConstructor(classOf[FileIO]).newInstance(delegate).asInstanceOf[FileIO]
+    new DefiningClassLoader(classOf[FileIO].getClassLoader)
+      .define(name, bytes)
+      .asSubclass(classOf[FileIO])
   }
 
   private val abfsPrefix = "abfss://data@acct.dfs.core.windows.net"
@@ -1097,6 +1088,15 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       s"got: $onAbfsReasons")
   }
 
+}
+
+/**
+ * Defines a class from its bytes even when `parent` has one of the same name, as the Iceberg
+ * runtime jar does for `ADLSFileIO`: `loadClass` would ask the parent first and return that one.
+ */
+private class DefiningClassLoader(parent: ClassLoader) extends ClassLoader(parent) {
+  def define(name: String, bytes: Array[Byte]): Class[_] =
+    defineClass(name, bytes, 0, bytes.length)
 }
 
 /** A store key that counts the calls to its `equals`. */
