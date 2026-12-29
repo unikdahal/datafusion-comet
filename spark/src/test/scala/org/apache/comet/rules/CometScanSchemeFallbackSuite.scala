@@ -21,14 +21,18 @@ package org.apache.comet.rules
 
 import java.io.File
 import java.net.URI
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import javax.tools.ToolProvider
 
 import scala.util.Random
 
 import org.apache.commons.io.FileUtils
-import org.apache.iceberg.{DataFiles, FileFormat, Table}
+import org.apache.iceberg.{DataFiles, FileFormat, HasTableOperations, Table}
+import org.apache.iceberg.hadoop.HadoopTableOperations
+import org.apache.iceberg.io.FileIO
 import org.apache.spark.SparkConf
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{CometTestBase, SaveMode}
@@ -40,8 +44,8 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.{CometConf, CometExplainInfo, CometIcebergTestBase, ExtendedExplainInfo, NativeBase}
-import org.apache.comet.hadoop.fs.{FakeAbfsFileSystem, FakeHdfsAuthorityFileSystem, FakeHDFSFileSystem, FakeHdfsSchemeFileSystem, FakeWasbSchemeFileSystem}
-import org.apache.comet.iceberg.IcebergStorageSchemes
+import org.apache.comet.hadoop.fs.{FakeAbfsFileSystem, FakeHdfsAuthorityFileSystem, FakeHDFSFileSystem, FakeHdfsSchemeFileSystem, FakeWasbSchemeFileSystem, FakeWasbsSchemeFileSystem}
+import org.apache.comet.iceberg.{IcebergReflection, IcebergStorageSchemes}
 import org.apache.comet.objectstore.NativeConfig
 
 /**
@@ -68,6 +72,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     // Back `wasb` with a local FS so an Iceberg table can live under a `wasb://` warehouse. The
     // native Iceberg storage factory has no arm for it, so that scan must be DECLINED, not claimed.
     conf.set("spark.hadoop.fs.wasb.impl", classOf[FakeWasbSchemeFileSystem].getName)
+    conf.set("spark.hadoop.fs.wasbs.impl", classOf[FakeWasbsSchemeFileSystem].getName)
     // Back `abfss` with a local FS so an Iceberg table can live under an `abfss://` warehouse.
     conf.set("spark.hadoop.fs.abfss.impl", classOf[FakeAbfsFileSystem].getName)
     // Intentionally NOT setting CometConf.COMET_LIBHDFS_SCHEMES -- `fake` is not natively readable,
@@ -208,6 +213,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       "File:///tmp/key.parquet",
       "http://bucket.example.com/key.parquet",
       "https://bucket.example.com/key.parquet",
+      "WASBS://container@acct.blob.core.windows.net/key.parquet",
       "wasb://container@acct/key.parquet").foreach { u =>
       assert(
         !CometScanRule.isIcebergReadableScheme(new URI(u), Set.empty),
@@ -372,66 +378,68 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     }
   }
 
-  test("iceberg scan and write decline a wasb table instead of failing at execution") {
-    // Regression guard for both scheme gates: the native Iceberg storage factory has no arm for
-    // `wasb`, so the scan and the write must each be declined with a reason naming the scheme
-    // and run in Spark, rather than be claimed and fail at execution with "Unsupported storage
-    // scheme: wasb".
-    assume(icebergAvailable, "Iceberg not available in classpath")
-    withTempIcebergDir { dir =>
-      val warehouse = s"${FakeWasbSchemeFileSystem.PREFIX}${dir.getAbsolutePath}/warehouse"
-      withSQLConf(
-        "spark.sql.catalog.wasb_catalog" -> "org.apache.iceberg.spark.SparkCatalog",
-        "spark.sql.catalog.wasb_catalog.type" -> "hadoop",
-        "spark.sql.catalog.wasb_catalog.warehouse" -> warehouse,
-        CometConf.COMET_ENABLED.key -> "true",
-        CometConf.COMET_EXEC_ENABLED.key -> "true",
-        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true",
-        CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
-        CometConf.COMET_ICEBERG_WRITE_SPLIT_OPERATOR_ENABLED.key -> "true",
-        // The VALUES source must be native, or the write is declined for its input before the
-        // write serde (and its scheme gate) is ever consulted.
-        CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
-        spark.sql("CREATE TABLE wasb_catalog.db.wasb_table (id INT, name STRING) USING iceberg")
-        try {
-          val insertPlans = capturePlans(spark) {
-            spark.sql(
-              "INSERT INTO wasb_catalog.db.wasb_table VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol')")
-          }
-          assert(insertPlans.nonEmpty, "no INSERT plan was captured")
-          val nativeWrites = insertPlans.flatMap(_.collectWithSubqueries {
-            case w: CometIcebergWriteExec => w
-          })
-          assert(
-            nativeWrites.isEmpty,
-            "`wasb://` has no native Iceberg storage factory arm; the write must fall back to " +
-              s"Spark, but Comet claimed it:\n${insertPlans.mkString("\n--\n")}")
-          val writeReasons = insertPlans.flatMap(new ExtendedExplainInfo().getFallbackReasons)
-          assert(
-            writeReasons.exists(_.contains("unsupported storage scheme: wasb")),
-            s"the write must be declined for its scheme, got reasons: $writeReasons")
+  // Regression guard for both scheme gates: the native Iceberg storage factory has no arm for
+  // `wasb` and admits `wasbs` for reads only, which `HadoopFileIO`, the FileIO here, does not
+  // qualify for. The scan and the write must each be declined with a reason naming the scheme and
+  // run in Spark, rather than be claimed and fail at execution with "Unsupported storage scheme".
+  Seq("wasb" -> FakeWasbSchemeFileSystem.PREFIX, "wasbs" -> FakeWasbsSchemeFileSystem.PREFIX)
+    .foreach { case (scheme, prefix) =>
+      test(s"iceberg scan and write decline a $scheme table instead of failing at execution") {
+        assume(icebergAvailable, "Iceberg not available in classpath")
+        withTempIcebergDir { dir =>
+          val catalog = s"${scheme}_catalog"
+          val table = s"$catalog.db.${scheme}_table"
+          val warehouse = s"$prefix${dir.getAbsolutePath}/warehouse"
+          withSQLConf(
+            s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+            s"spark.sql.catalog.$catalog.type" -> "hadoop",
+            s"spark.sql.catalog.$catalog.warehouse" -> warehouse,
+            CometConf.COMET_ENABLED.key -> "true",
+            CometConf.COMET_EXEC_ENABLED.key -> "true",
+            CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true",
+            CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+            CometConf.COMET_ICEBERG_WRITE_SPLIT_OPERATOR_ENABLED.key -> "true",
+            // The VALUES source must be native, or the write is declined for its input before the
+            // write serde (and its scheme gate) is ever consulted.
+            CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+            spark.sql(s"CREATE TABLE $table (id INT, name STRING) USING iceberg")
+            try {
+              val insertPlans = capturePlans(spark) {
+                spark.sql(s"INSERT INTO $table VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol')")
+              }
+              assert(insertPlans.nonEmpty, "no INSERT plan was captured")
+              val nativeWrites = insertPlans.flatMap(_.collectWithSubqueries {
+                case w: CometIcebergWriteExec => w
+              })
+              assert(
+                nativeWrites.isEmpty,
+                s"the `$scheme://` write must fall back to Spark, but Comet claimed it:" +
+                  s"\n${insertPlans.mkString("\n--\n")}")
+              val writeReasons = insertPlans.flatMap(new ExtendedExplainInfo().getFallbackReasons)
+              assert(
+                writeReasons.exists(_.contains(s"unsupported storage scheme: $scheme")),
+                s"the write must be declined for its scheme, got reasons: $writeReasons")
 
-          val (_, cometPlan) = checkSparkAnswerAndFallbackReason(
-            "SELECT * FROM wasb_catalog.db.wasb_table ORDER BY id",
-            "wasb")
-          val nativeScans = cometPlan.collect { case s: CometIcebergNativeScanExec => s }
-          assert(
-            nativeScans.isEmpty,
-            "`wasb://` has no native Iceberg storage factory arm; the scan must fall back to " +
-              s"Spark, but Comet claimed it:\n$cometPlan")
-          // Nothing but the scheme may have caused the fallback: every reason names `wasb`,
-          // except the one the operator above records about its now-Spark BatchScanExec child.
-          val scanReasons = new ExtendedExplainInfo().getFallbackReasons(cometPlan)
-          val unrelated = scanReasons.filterNot(_.contains("wasb"))
-          assert(
-            unrelated.forall(_.contains("BatchScanExec")),
-            s"fallback reasons other than the scheme were recorded: $unrelated")
-        } finally {
-          spark.sql("DROP TABLE wasb_catalog.db.wasb_table")
+              val (_, cometPlan) =
+                checkSparkAnswerAndFallbackReason(s"SELECT * FROM $table ORDER BY id", scheme)
+              val nativeScans = cometPlan.collect { case s: CometIcebergNativeScanExec => s }
+              assert(
+                nativeScans.isEmpty,
+                s"the `$scheme://` scan must fall back to Spark, but Comet claimed it:\n$cometPlan")
+              // Nothing but the scheme may have caused the fallback: every reason names it,
+              // except the one the operator above records about its now-Spark BatchScanExec child.
+              val scanReasons = new ExtendedExplainInfo().getFallbackReasons(cometPlan)
+              val unrelated = scanReasons.filterNot(_.contains(scheme))
+              assert(
+                unrelated.forall(_.contains("BatchScanExec")),
+                s"fallback reasons other than the scheme were recorded: $unrelated")
+            } finally {
+              spark.sql(s"DROP TABLE $table")
+            }
+          }
         }
       }
     }
-  }
 
   test("native scan claims hdfs:// when libhdfs.schemes is unset (native-default lockstep)") {
     // Native `is_hdfs_scheme` treats `hdfs` as readable when `fs.comet.libhdfs.schemes` is unset,
@@ -840,7 +848,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
   private def planIcebergScan(
       dataFiles: Seq[String],
       catalogProps: Seq[(String, String)] = Seq.empty,
-      metadataPrefix: String): (Seq[CometBatchScanExec], Set[String]) = {
+      metadataPrefix: String,
+      adlsFileIO: Boolean = false): (Seq[CometBatchScanExec], Set[String]) = {
     // A catalog of its own, so no test reads another's cached catalog or warehouse.
     val catalog = s"abfs_gate_${UUID.randomUUID().toString.take(8)}"
     var claimed = Seq.empty[CometBatchScanExec]
@@ -873,6 +882,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
         withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
           sparkPlan = spark.sql(s"SELECT id FROM $catalog.db.t").queryExecution.executedPlan
         }
+        if (adlsFileIO) useAdlsFileIO(sparkPlan)
         withSQLConf(
           CometConf.COMET_ENABLED.key -> "true",
           CometConf.COMET_EXEC_ENABLED.key -> "true",
@@ -889,6 +899,65 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       }
     }
     (claimed, reasons)
+  }
+
+  /** Gives the Iceberg table each scan of `plan` reads an `ADLSFileIO`. */
+  private def useAdlsFileIO(plan: SparkPlan): Unit = {
+    val scans = plan.collect { case s: BatchScanExec => s.scan }
+    assert(scans.nonEmpty, s"no Iceberg scan in:\n$plan")
+    scans.foreach { scan =>
+      val table = IcebergReflection.getTable(scan).get.asInstanceOf[HasTableOperations]
+      val ops = table.operations()
+      val field = classOf[HadoopTableOperations].getDeclaredField("fileIO")
+      field.setAccessible(true)
+      field.set(ops, newAdlsFileIO(ops.io()))
+      assert(table.asInstanceOf[Table].io().getClass.getSimpleName == "ADLSFileIO")
+    }
+  }
+
+  /**
+   * A FileIO that carries iceberg-java's `ADLSFileIO` class name, which is what the gates go by,
+   * and reads through `delegate`. The real class cannot be loaded without the Azure SDK, which is
+   * not on the test classpath. Defined in a class loader of its own, so it shadows nothing.
+   */
+  private def newAdlsFileIO(delegate: FileIO): FileIO = {
+    val source =
+      """package org.apache.iceberg.azure.adlsv2;
+        |import org.apache.iceberg.io.*;
+        |public class ADLSFileIO implements FileIO {
+        |  private final FileIO delegate;
+        |  public ADLSFileIO(FileIO delegate) { this.delegate = delegate; }
+        |  public InputFile newInputFile(String path) { return delegate.newInputFile(path); }
+        |  public OutputFile newOutputFile(String path) { return delegate.newOutputFile(path); }
+        |  public void deleteFile(String path) { delegate.deleteFile(path); }
+        |  public java.util.Map<String, String> properties() {
+        |    return java.util.Collections.singletonMap(
+        |        "adls.sas-token.acct.blob.core.windows.net", "sig");
+        |  }
+        |}
+        |""".stripMargin
+    val dir = Files.createTempDirectory(fakeRootDir.toPath, "adls").toFile
+    val file = new File(dir, "ADLSFileIO.java")
+    FileUtils.writeStringToFile(file, source, StandardCharsets.UTF_8)
+    val iceberg = new File(classOf[FileIO].getProtectionDomain.getCodeSource.getLocation.toURI)
+    val exit = ToolProvider.getSystemJavaCompiler
+      .run(
+        null,
+        null,
+        null,
+        "-proc:none",
+        "-cp",
+        iceberg.getPath,
+        "-d",
+        dir.getPath,
+        file.getPath)
+    assert(exit == 0, "could not compile the ADLSFileIO stand-in")
+    val name = "org.apache.iceberg.azure.adlsv2.ADLSFileIO"
+    val bytes = FileUtils.readFileToByteArray(new File(dir, s"${name.replace('.', '/')}.class"))
+    val loader = new ClassLoader(classOf[FileIO].getClassLoader) {
+      def define(): Class[_] = defineClass(name, bytes, 0, bytes.length)
+    }
+    loader.define().getConstructor(classOf[FileIO]).newInstance(delegate).asInstanceOf[FileIO]
   }
 
   private val abfsPrefix = "abfss://data@acct.dfs.core.windows.net"
@@ -973,6 +1042,40 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(
       claimed.isEmpty && abfsReasonsMatching(reasons, "Hadoop's WASB driver"),
       s"got: $reasons")
+  }
+
+  test("iceberg wasbs scan: a table read through ADLSFileIO is claimed") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val wasbsPrefix = FakeWasbsSchemeFileSystem.PREFIX
+    val (claimed, reasons) = planIcebergScan(
+      Seq(s"$wasbsPrefix/t/1.parquet", s"$wasbsPrefix/t/2.parquet"),
+      metadataPrefix = wasbsPrefix,
+      adlsFileIO = true)
+    assert(claimed.nonEmpty, s"must be claimed: $reasons")
+
+    val (claimedWasb, wasbReasons) = planIcebergScan(
+      Seq("wasb://data@acct.blob.core.windows.net/t/1.parquet"),
+      metadataPrefix = FakeWasbSchemeFileSystem.PREFIX,
+      adlsFileIO = true)
+    assert(
+      claimedWasb.isEmpty && abfsReasonsMatching(wasbReasons, "scheme 'wasb'"),
+      s"got: $wasbReasons")
+  }
+
+  test("iceberg scan mixing abfss and wasbs files of a container is declined") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    // With HadoopFileIO the two schemes authenticate differently, so a `wasbs` file must not
+    // reach native on the credentials of the `abfss` ones.
+    Seq(false, true).foreach { adlsFileIO =>
+      val (claimed, reasons) = planIcebergScan(
+        Seq(s"$abfsPrefix/t/1.parquet", s"${FakeWasbsSchemeFileSystem.PREFIX}/t/2.parquet"),
+        metadataPrefix = abfsPrefix,
+        adlsFileIO = adlsFileIO)
+      assert(
+        claimed.isEmpty &&
+          abfsReasonsMatching(reasons, "more than one ABFS container or account"),
+        s"ADLSFileIO $adlsFileIO, got: $reasons")
+    }
   }
 
   test("iceberg abfss scan: ABFS mixed with another storage is declined") {
