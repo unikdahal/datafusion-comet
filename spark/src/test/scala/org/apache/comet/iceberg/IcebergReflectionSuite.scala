@@ -487,6 +487,14 @@ class IcebergReflectionSuite extends AnyFunSuite {
     val wrapped = IcebergReflection.abfsStorageHadoopConf(new IoTable(encrypting), location)
     assert(wrapped.exists(_.isDefined), s"EncryptingFileIO(HadoopFileIO): $wrapped")
 
+    // Hadoop's WASB driver authenticates with keys of its own, which native does not read.
+    Seq(hadoopIO, encrypting).foreach { io =>
+      val wasbs = IcebergReflection.abfsStorageHadoopConf(
+        new IoTable(io),
+        "wasbs://data@acct.blob.core.windows.net/db/t/data/f.parquet")
+      assert(wasbs.swap.exists(_.contains("WASB driver")), s"HadoopFileIO on wasbs: $wasbs")
+    }
+
     val other = IcebergReflection.abfsStorageHadoopConf(
       new IoTable(new org.apache.iceberg.inmemory.InMemoryFileIO()),
       location)

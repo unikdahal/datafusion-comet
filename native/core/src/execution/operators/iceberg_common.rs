@@ -67,9 +67,11 @@ pub(crate) fn storage_factory_for(
     // time, so admitting `S3://` here would only defer the failure. Aliases are held to the same
     // rule (`is_iceberg_alias_scheme`). The JVM gates match verbatim.
     let scheme = scheme_of(path);
-    if !builtin_storage_schemes(access_mode).contains(&scheme)
-        && !is_s3_family_scheme(scheme, catalog_properties)
-    {
+    let listed = |mode| builtin_storage_schemes(mode).contains(&scheme);
+    // A built-in scheme is never an alias: naming the read-only `wasbs` or `oss` in
+    // `fs.comet.s3Compliant.schemes` must not open it for writes.
+    let builtin = listed(AccessMode::Read) || listed(AccessMode::Write);
+    if !listed(access_mode) && (builtin || !is_s3_family_scheme(scheme, catalog_properties)) {
         return Err(DataFusionError::Execution(format!(
             "Unsupported storage scheme: {scheme}"
         )));
@@ -79,7 +81,7 @@ pub(crate) fn storage_factory_for(
         "memory" => Ok((Arc::new(OpenDalStorageFactory::Memory), true)),
         "gs" => Ok((Arc::new(OpenDalStorageFactory::Gcs), true)),
         "oss" => Ok((Arc::new(OpenDalStorageFactory::Oss), true)),
-        "abfs" | "abfss" => Ok((Arc::new(OpenDalStorageFactory::Azdls), true)),
+        "abfs" | "abfss" | "wasbs" => Ok((Arc::new(OpenDalStorageFactory::Azdls), true)),
         // s3, s3a, and any opted-in s3-compliant alias (e.g. blob) route to the S3 backend. Listed
         // last so the built-in backends above stay authoritative even if one of their schemes is
         // also named in `fs.comet.s3Compliant.schemes`. An alias additionally gets a wrapper that
@@ -304,11 +306,12 @@ fn cached_file_io(
 /// memory backend is a fresh empty in-process store the write path assembles manifests in, so a
 /// read finds nothing. `oss` is read-only: no `oss.*` property is forwarded and no test covers it.
 /// `abfs` and `abfss` take their credentials from the `adls.*` properties the JVM gates derive
-/// (`IcebergAdlsProperties`). `wasb` and `wasbs` are not listed: nothing translates their Hadoop
-/// credentials.
+/// (`IcebergAdlsProperties`). `wasbs` is read-only and only reaches native for a table whose
+/// `FileIO` is `ADLSFileIO`: nothing translates the Hadoop WASB credentials. `wasb` is not listed:
+/// iceberg-rust reaches it over plain HTTP, and `ADLSFileIO` over HTTPS.
 pub(crate) fn builtin_storage_schemes(access_mode: AccessMode) -> &'static [&'static str] {
     match access_mode {
-        AccessMode::Read => &["abfs", "abfss", "file", "gs", "oss", "s3", "s3a"],
+        AccessMode::Read => &["abfs", "abfss", "file", "gs", "oss", "s3", "s3a", "wasbs"],
         AccessMode::Write => &["abfs", "abfss", "file", "memory", "gs", "s3", "s3a"],
     }
 }
@@ -904,7 +907,12 @@ mod tests {
         // (`S3://bucket/key` fails its `s3://bucket/` prefix check), so the factory must not
         // admit what the open cannot serve. The JVM gates match the built-in set verbatim too.
         for mode in [AccessMode::Read, AccessMode::Write] {
-            for path in ["S3://bucket/key", "File:///tmp/x", "GS://bucket/key"] {
+            for path in [
+                "S3://bucket/key",
+                "File:///tmp/x",
+                "GS://bucket/key",
+                "WASBS://data@acct.blob.core.windows.net/key",
+            ] {
                 let err = factory_result(path, mode).unwrap_err();
                 assert!(
                     err.contains("Unsupported storage scheme"),
@@ -1021,9 +1029,60 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn wasbs_reads_use_the_sas_token_of_the_blob_host() {
+        // `new_input` does not look at the path, so issue a request. A token found for the path's
+        // account replaces the configured account; without one, the account check fails before
+        // any request. The `.invalid` suffix never resolves.
+        let path = "wasbs://data@acct.blob.storage.invalid/db/t/data/a.parquet";
+        let read_error = |token_host: &'static str| async move {
+            let properties = HashMap::from([
+                ("adls.account-name".to_string(), "other".to_string()),
+                (
+                    format!("adls.sas-token.{token_host}"),
+                    "sv=1&sig=x".to_string(),
+                ),
+            ]);
+            let (file_io, _) =
+                build_file_io(&properties, path, "test_cat", AccessMode::Read).unwrap();
+            let input = file_io.new_input(path).unwrap();
+            format!("{:?}", input.exists().await.unwrap_err())
+        };
+
+        // Keyed by the blob host, as a REST catalog vends the token for a `wasbs://` location.
+        let err = read_error("acct.blob.storage.invalid").await;
+        assert!(!err.contains("Account name mismatch"), "{err}");
+        assert!(err.contains("acct.dfs.storage.invalid"), "{err}");
+
+        // `ADLSFileIO` looks the token up by the location's own host too.
+        let err = read_error("acct.dfs.storage.invalid").await;
+        assert!(err.contains("Account name mismatch"), "{err}");
+    }
+
+    #[test]
+    fn a_read_only_scheme_stays_read_only_when_listed_as_an_alias() {
+        let props = HashMap::from([(
+            "fs.comet.s3Compliant.schemes".to_string(),
+            "wasbs,oss".to_string(),
+        )]);
+        for path in [
+            "wasbs://data@acct.blob.core.windows.net/db/t/data/a.parquet",
+            "oss://bucket/key",
+        ] {
+            assert!(storage_factory_for(path, &props, "test_cat", AccessMode::Read).is_ok());
+            for props in [&props, &HashMap::new()] {
+                let err = storage_factory_for(path, props, "test_cat", AccessMode::Write)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("Unsupported storage scheme"), "{path}: {err}");
+            }
+        }
+    }
+
     #[test]
     fn unlisted_schemes_are_rejected_for_both_modes() {
-        let unlisted = ["hdfs", "wasb", "wasbs", "gcs", "http", "https", "azure"];
+        let unlisted = ["hdfs", "wasb", "gcs", "http", "https", "azure"];
         for mode in [AccessMode::Read, AccessMode::Write] {
             for scheme in unlisted {
                 let err = factory_result(&format!("{scheme}://bucket/path"), mode).unwrap_err();

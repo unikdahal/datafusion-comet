@@ -138,7 +138,7 @@ safe partial pruning is tracked in [#5883](https://github.com/apache/datafusion-
 - Local filesystem
 - S3-compatible storage (AWS S3, MinIO)
 - Google Cloud Storage (`gs`) and Alibaba Cloud OSS (`oss`)
-- Azure Data Lake Storage Gen2 (`abfs`, `abfss`; see [Azure](#azure))
+- Azure Data Lake Storage Gen2 (`abfs`, `abfss`, and `wasbs` for reads; see [Azure](#azure))
 
 HDFS-backed tables are not supported by the native Iceberg reader and fall back to Spark.
 
@@ -230,7 +230,7 @@ IMDS endpoint. Unlike the Parquet scan, it does not read the `AZURE_*` environme
 These also fall back to Spark:
 
 - A scan whose data and delete files span more than one ABFS container or account. `abfs` and
-  `abfss` locations of the same container count as one.
+  `abfss` locations of the same container count as one; `abfss` and `wasbs` locations do not.
 - A scan that mixes ABFS with another storage, such as ABFS data files under metadata on another
   storage, or data files on S3 beside ABFS ones. The native reader opens every file of a scan
   through one storage, chosen from the metadata location.
@@ -238,7 +238,8 @@ These also fall back to Spark:
   `fs.azure.always.use.https=false`. iceberg-rust reaches `abfs://` over plain HTTP, while
   hadoop-azure uses HTTPS by default and `ADLSFileIO` always does. Use `abfss://`.
 - A data, delete or metadata location without a container, whose host is not
-  `<account>.dfs.<suffix>`, or that names a port other than the scheme's default.
+  `<account>.dfs.<suffix>` (`<account>.blob.<suffix>` for `wasbs`), or that names a port other than
+  the scheme's default.
 - A table whose `FileIO` for the location is neither `HadoopFileIO` nor `ADLSFileIO`, once a
   `ResolvingFileIO` is resolved and an `EncryptingFileIO` is looked through, such as one behind
   another wrapper.
@@ -250,7 +251,14 @@ These also fall back to Spark:
 - With any other `FileIO`, the properties `adls.connection-string.<account>` (iceberg-java's
   endpoint override), `adls.token` and `adls.token-credential-provider`, which iceberg-rust does not
   read.
-- `wasb` and `wasbs` locations.
+- `wasb` locations, writes to `wasbs` locations, and a `wasbs` location read through
+  `HadoopFileIO`: Hadoop's WASB driver has credential keys of its own.
+
+The native reader opens `wasbs://<container>@<account>.blob.<suffix>/...` when the table's `FileIO`
+is `ADLSFileIO`, but through the account's `<account>.dfs.<suffix>` endpoint, while `ADLSFileIO` can
+read from the `blob` one. Comet does not check at planning time that the `dfs` endpoint is
+reachable: where a firewall or a missing private endpoint blocks it, the query fails instead of
+falling back to Spark. Disable the native Iceberg scan for such tables.
 
 Other `fs.azure.*` settings, such as retries and buffer sizes, do not apply. REST-vended SAS tokens
 are read when the table is loaded and are not refreshed, so a scan or write that outlives the token
