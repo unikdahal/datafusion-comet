@@ -138,7 +138,7 @@ safe partial pruning is tracked in [#5883](https://github.com/apache/datafusion-
 - Local filesystem
 - S3-compatible storage (AWS S3, MinIO)
 - Google Cloud Storage (`gs`) and Alibaba Cloud OSS (`oss`)
-- Azure Data Lake Storage Gen2 (`abfs`, `abfss`; see [Azure](#azure))
+- Azure Data Lake Storage Gen2 (`abfs`, `abfss`, and `wasbs` for reads; see [Azure](#azure))
 
 HDFS-backed tables are not supported by the native Iceberg reader and fall back to Spark.
 
@@ -250,7 +250,11 @@ These also fall back to Spark:
 - With any other `FileIO`, the properties `adls.connection-string.<account>` (iceberg-java's
   endpoint override), `adls.token` and `adls.token-credential-provider`, which iceberg-rust does not
   read.
-- `wasb` and `wasbs` locations.
+- `wasb` locations, and writes to `wasbs` locations. The native reader opens
+  `wasbs://<container>@<account>.blob.<suffix>/...` when the table's `FileIO` is `ADLSFileIO`,
+  through the account's `<account>.dfs.<suffix>` endpoint, which executors must be able to reach.
+  With `HadoopFileIO` a `wasbs` location falls back: Hadoop's WASB driver has credential keys of
+  its own.
 
 Other `fs.azure.*` settings, such as retries and buffer sizes, do not apply. REST-vended SAS tokens
 are read when the table is loaded and are not refreshed, so a scan or write that outlives the token

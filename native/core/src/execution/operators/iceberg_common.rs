@@ -79,7 +79,7 @@ pub(crate) fn storage_factory_for(
         "memory" => Ok((Arc::new(OpenDalStorageFactory::Memory), true)),
         "gs" => Ok((Arc::new(OpenDalStorageFactory::Gcs), true)),
         "oss" => Ok((Arc::new(OpenDalStorageFactory::Oss), true)),
-        "abfs" | "abfss" => Ok((Arc::new(OpenDalStorageFactory::Azdls), true)),
+        "abfs" | "abfss" | "wasbs" => Ok((Arc::new(OpenDalStorageFactory::Azdls), true)),
         // s3, s3a, and any opted-in s3-compliant alias (e.g. blob) route to the S3 backend. Listed
         // last so the built-in backends above stay authoritative even if one of their schemes is
         // also named in `fs.comet.s3Compliant.schemes`. An alias additionally gets a wrapper that
@@ -304,11 +304,12 @@ fn cached_file_io(
 /// memory backend is a fresh empty in-process store the write path assembles manifests in, so a
 /// read finds nothing. `oss` is read-only: no `oss.*` property is forwarded and no test covers it.
 /// `abfs` and `abfss` take their credentials from the `adls.*` properties the JVM gates derive
-/// (`IcebergAdlsProperties`). `wasb` and `wasbs` are not listed: nothing translates their Hadoop
-/// credentials.
+/// (`IcebergAdlsProperties`). `wasbs` is read-only and only reaches native for a table whose
+/// `FileIO` is `ADLSFileIO`: nothing translates the Hadoop WASB credentials. `wasb` is not listed:
+/// iceberg-rust reaches it over plain HTTP, and `ADLSFileIO` over HTTPS.
 pub(crate) fn builtin_storage_schemes(access_mode: AccessMode) -> &'static [&'static str] {
     match access_mode {
-        AccessMode::Read => &["abfs", "abfss", "file", "gs", "oss", "s3", "s3a"],
+        AccessMode::Read => &["abfs", "abfss", "file", "gs", "oss", "s3", "s3a", "wasbs"],
         AccessMode::Write => &["abfs", "abfss", "file", "memory", "gs", "s3", "s3a"],
     }
 }
@@ -1022,8 +1023,23 @@ mod tests {
     }
 
     #[test]
+    fn wasbs_locations_open_for_reads_only() {
+        // Keyed by the blob host, as a REST catalog vends the token for a `wasbs://` location.
+        let properties = HashMap::from([(
+            "adls.sas-token.acct.blob.core.windows.net".to_string(),
+            "sv=1&sig=x".to_string(),
+        )]);
+        let path = "wasbs://data@acct.blob.core.windows.net/db/t/data/a.parquet";
+        let (file_io, _) = build_file_io(&properties, path, "test_cat", AccessMode::Read).unwrap();
+        assert!(file_io.new_input(path).is_ok());
+
+        let err = factory_result(path, AccessMode::Write).unwrap_err();
+        assert!(err.contains("Unsupported storage scheme: wasbs"), "{err}");
+    }
+
+    #[test]
     fn unlisted_schemes_are_rejected_for_both_modes() {
-        let unlisted = ["hdfs", "wasb", "wasbs", "gcs", "http", "https", "azure"];
+        let unlisted = ["hdfs", "wasb", "gcs", "http", "https", "azure"];
         for mode in [AccessMode::Read, AccessMode::Write] {
             for scheme in unlisted {
                 let err = factory_result(&format!("{scheme}://bucket/path"), mode).unwrap_err();

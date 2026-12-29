@@ -261,6 +261,7 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
     abfsTransportProblem(abfs, None).getOrElse(fail("admitted")) should include("ADLSFileIO")
     abfsTransportProblem(abfs, Some(http)) shouldBe None
     abfsTransportProblem("abfss://data@acct.dfs.core.windows.net/f", None) shouldBe None
+    abfsTransportProblem("wasbs://data@acct.blob.core.windows.net/f", None) shouldBe None
   }
 
   test("abfsLocationProblem - container and <account>.dfs.<suffix> host required") {
@@ -268,7 +269,9 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       "abfss://data@acct.dfs.core.windows.net/t/f.parquet",
       "abfs://data@ACCT.DFS.core.chinacloudapi.cn/f",
       "abfss://data:pw@acct.dfs.core.windows.net:443/f",
-      "abfs://data@acct.dfs.core.windows.net:80/f").foreach { location =>
+      "abfs://data@acct.dfs.core.windows.net:80/f",
+      "wasbs://data@acct.blob.core.windows.net/t/f.parquet",
+      "wasbs://data@acct.blob.core.windows.net:443/f").foreach { location =>
       abfsLocationProblem(location) shouldBe None
     }
     Seq(
@@ -281,6 +284,8 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       "abfss://data@acct.dfs./f" -> "host",
       "abfss://data@acct.dfs.core.windows.net:8443/f" -> "port 8443",
       "abfs://data@acct.dfs.core.windows.net:443/f" -> "port 443",
+      "wasbs://data@acct.dfs.core.windows.net/f" -> "<account>.blob.",
+      "wasbs://data@acct.blob.core.windows.net:80/f" -> "port 80",
       "abfss:/data/f" -> "authority").foreach { case (location, problem) =>
       abfsLocationProblem(location).getOrElse(fail(s"$location admitted")) should include(problem)
     }
@@ -294,6 +299,8 @@ class IcebergAdlsPropertiesSuite extends AnyFunSuite with Matchers {
       "abfss://data@acct.dfs.core.windows.net"
     isAbfsLocation("abfss://data@acct.dfs.core.windows.net/f") shouldBe true
     isAbfsLocation("ABFSS://data@acct.dfs.core.windows.net/f") shouldBe false
+    isAbfsLocation("wasbs://data@acct.blob.core.windows.net/f") shouldBe true
+    isAbfsLocation("wasb://data@acct.blob.core.windows.net/f") shouldBe false
     isAbfsLocation("s3://bucket/f") shouldBe false
   }
 }

@@ -146,7 +146,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     // The lazy sets must be what the JNI probe answers, not an empty set from a load that ran
     // before the library was ready. `oss` is read-only (no `oss.*` property forwarding for
     // writes) and `memory` is write-only (a fresh in-process store per FileIO, so a read finds
-    // nothing); `wasb`, `wasbs` and `gcs` have no storage factory arm at all.
+    // nothing); `wasbs` is read-only, and `wasb` and `gcs` have no storage factory arm at all.
     assume(NativeBase.isLoaded, "Comet native library not loaded")
     val read = IcebergStorageSchemes.read
     val write = IcebergStorageSchemes.write
@@ -172,7 +172,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
         write.contains(scheme),
         s"$scheme must be in the native write schemes ${write.toSeq.sorted}")
     }
-    Seq("wasb", "wasbs", "gcs").foreach { scheme =>
+    assert(read.contains("wasbs") && !write.contains("wasbs"), s"wasbs: $read, $write")
+    Seq("wasb", "gcs").foreach { scheme =>
       assert(
         !read.contains(scheme),
         s"$scheme must not be in the native read schemes ${read.toSeq.sorted}")
@@ -184,7 +185,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
 
   test("iceberg gate: builtin allowlist admitted, unbuildable schemes rejected") {
     // The Iceberg gate is the allowlist the native storage factory publishes over JNI. Narrower
-    // than the Parquet gate: object_store recognizes http and the WASB schemes, but the native
+    // than the Parquet gate: object_store recognizes http and `wasb`, but the native
     // Iceberg storage factory has no arm for them, so reject up-front rather than fail at
     // execution. `memory` is write-only (a fresh in-process store per FileIO holds no table), and
     // the built-in set matches verbatim because native opens a location by its raw scheme.
@@ -195,7 +196,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       "gs://bucket/key.parquet",
       "oss://bucket/key.parquet",
       "abfs://container@acct.dfs.core.windows.net/key.parquet",
-      "abfss://container@acct.dfs.core.windows.net/key.parquet").foreach { u =>
+      "abfss://container@acct.dfs.core.windows.net/key.parquet",
+      "wasbs://container@acct.blob.core.windows.net/key.parquet").foreach { u =>
       assert(
         CometScanRule.isIcebergReadableScheme(new URI(u), Set.empty),
         s"$u must be iceberg-readable; icebergReadableSchemes has regressed")
@@ -206,8 +208,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       "File:///tmp/key.parquet",
       "http://bucket.example.com/key.parquet",
       "https://bucket.example.com/key.parquet",
-      "wasb://container@acct/key.parquet",
-      "wasbs://container@acct/key.parquet").foreach { u =>
+      "wasb://container@acct/key.parquet").foreach { u =>
       assert(
         !CometScanRule.isIcebergReadableScheme(new URI(u), Set.empty),
         s"$u must not be iceberg-readable; storage_factory_for rejects it for reads")
@@ -961,6 +962,16 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       metadataPrefix = abfsPrefix)
     assert(
       claimed.isEmpty && abfsReasonsMatching(reasons, "cannot open the ABFS location"),
+      s"got: $reasons")
+  }
+
+  test("iceberg wasbs scan: a table read through HadoopFileIO is declined") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val (claimed, reasons) = planIcebergScan(
+      Seq("wasbs://data@acct.blob.core.windows.net/t/1.parquet"),
+      metadataPrefix = abfsPrefix)
+    assert(
+      claimed.isEmpty && abfsReasonsMatching(reasons, "Hadoop's WASB driver"),
       s"got: $reasons")
   }
 

@@ -79,7 +79,19 @@ private[comet] object IcebergAdlsProperties {
     conf
   }
 
-  def isAbfsScheme(scheme: String): Boolean = scheme == "abfs" || scheme == "abfss"
+  /**
+   * The schemes of the locations handled here. `wasbs` counts: iceberg-java's `ADLSFileIO` and
+   * iceberg-rust both open it, and catalogs vend its SAS token under its
+   * `<account>.blob.<suffix>` host. iceberg-rust reads it through the account's `dfs` endpoint.
+   * `wasb` does not: iceberg-rust reaches it over plain HTTP, and `ADLSFileIO` over HTTPS.
+   */
+  def isAbfsScheme(scheme: String): Boolean =
+    scheme == "abfs" || scheme == "abfss" || scheme == WasbsScheme
+
+  private val WasbsScheme = "wasbs"
+
+  /** True for a `wasbs` location, which only an `ADLSFileIO` table may read natively. */
+  def isWasbsLocation(location: String): Boolean = location.startsWith(s"$WasbsScheme:")
 
   /** True when `location`'s scheme, read up to the first `:` as native does, is ABFS. */
   def isAbfsLocation(location: String): Boolean = {
@@ -104,9 +116,10 @@ private[comet] object IcebergAdlsProperties {
 
   /**
    * The container and host of `location`, or why iceberg-rust cannot open it: its Azure storage
-   * takes the container from the user info, requires a `<account>.dfs.<endpoint suffix>` host,
-   * and connects to the scheme's default port whatever the location names. String-based, like the
-   * native parser, because an Iceberg location may carry characters `java.net.URI` rejects.
+   * takes the container from the user info, requires a `<account>.dfs.<endpoint suffix>` host
+   * (`<account>.blob.<endpoint suffix>` for `wasbs`), and connects to the scheme's default port
+   * whatever the location names. String-based, like the native parser, because an Iceberg
+   * location may carry characters `java.net.URI` rejects.
    */
   def abfsAuthority(location: String): Either[String, AbfsAuthority] = {
     val colon = location.indexOf(':')
@@ -122,12 +135,13 @@ private[comet] object IcebergAdlsProperties {
       val host = hostAndPort.takeWhile(_ != ':')
       val labels = host.split("\\.", -1).toSeq
       val port = hostAndPort.dropWhile(_ != ':').drop(1)
-      val defaultPort = if (scheme == "abfss") "443" else "80"
+      val defaultPort = if (scheme == "abfs") "80" else "443"
+      val service = if (scheme == WasbsScheme) "blob" else "dfs"
       if (container.isEmpty) {
         Left("it names no container (`<container>@<account>...`)")
       } else if (labels.length < 3 || labels.exists(_.isEmpty) ||
-        !labels(1).equalsIgnoreCase("dfs")) {
-        Left("its host is not `<account>.dfs.<endpoint suffix>`")
+        !labels(1).equalsIgnoreCase(service)) {
+        Left(s"its host is not `<account>.$service.<endpoint suffix>`")
       } else if (port.nonEmpty && port != defaultPort) {
         Left(s"it names port $port, and the native storage connects to $defaultPort")
       } else {

@@ -29,6 +29,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 
 import org.apache.comet.CometConf
+import org.apache.comet.objectstore.IcebergAdlsProperties
 import org.apache.comet.util.ClassLoaders
 
 /**
@@ -692,7 +693,9 @@ object IcebergReflection extends Logging {
    * table: `Right(Some)` for a `HadoopFileIO`, `Right(None)` for an `ADLSFileIO`, which reads its
    * own properties. A `ResolvingFileIO` is resolved for `location` and an `EncryptingFileIO` is
    * looked through to the FileIO it wraps. Any other FileIO, such as a wrapper that hides its
-   * delegate, is a `Left` reason, so callers fall back rather than guess the credentials.
+   * delegate, is a `Left` reason, so callers fall back rather than guess the credentials. So is a
+   * `HadoopFileIO` for a `wasbs` location: Hadoop's WASB driver has its own credential keys and
+   * reaches the Blob endpoint, and native would use the ABFS keys and the Data Lake endpoint.
    */
   def abfsStorageHadoopConf(table: Any, location: String): Either[String, Option[Configuration]] =
     getFileIO(table)
@@ -711,6 +714,12 @@ object IcebergReflection extends Logging {
       encryptingFileIODelegate(fileIO)
         .toRight(s"could not read the FileIO that ${cls.getName} wraps")
         .flatMap(abfsStorageHadoopConfOf(_, location))
+    } else if (classNameInHierarchy(cls, Set(ClassNames.HADOOP_FILE_IO)) &&
+      IcebergAdlsProperties.isWasbsLocation(location)) {
+      Left(
+        s"${cls.getName} opens wasbs:// locations with Hadoop's WASB driver, whose " +
+          "credentials Comet does not translate; read the table through ADLSFileIO, or use " +
+          "abfss:// locations")
     } else if (classNameInHierarchy(cls, Set(ClassNames.HADOOP_FILE_IO))) {
       val conf =
         try {
